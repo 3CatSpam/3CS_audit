@@ -1,0 +1,27 @@
+[package]
+name = "threecs-audit"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+futures = "0.3.34"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
+semver = "1.0.28"
+serde_json = "1.0.157"
+base64 = "0.23.1"
+sha2 = "0.11.3"
+unicode-segmentation = "1.14.0"
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default", "gzip"] }
+url = "2.5.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-app-kit = "0.3.2"
+objc2-foundation = "0.3.2"
+objc2-web-kit = "0.3.2"
+
+[target."cfg(windows)".build-dependencies]
+ico = "0.6.0"
+winresource = "0.1.34"
