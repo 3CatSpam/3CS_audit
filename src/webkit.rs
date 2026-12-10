@@ -24,7 +24,7 @@ impl Worker {
     /// Starts loading `url` in a fresh, private 1280×800 page.
     pub fn load(url: &str) -> Result<Self, String> {
         let mtm = MainThreadMarker::new().ok_or("WebKit must be driven from the main thread")?;
-        let nsurl = NSURL::URLWithString(&NSString::from_str(url)).ok_or_else(|| format!("Not a valid address: {url}"))?;
+        let nsurl = NSURL::URLWithString(&NSString::from_str(url)).ok_or_else(|| tf!("Not a valid address: {url}", "Adresse invalide : {url}"))?;
         unsafe {
             let config = WKWebViewConfiguration::new(mtm);
             config.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
@@ -101,7 +101,7 @@ impl Worker {
             } else {
                 match unsafe { result.as_ref() }.and_then(|r| r.downcast_ref::<NSString>()) {
                     Some(text) => Ok(text.to_string()),
-                    None => Err("The page did not return readable audit results.".into()),
+                    None => Err(t!("The page did not return readable audit results.", "La page n'a pas renvoyé de résultats d'audit lisibles.").into()),
                 }
             };
             let _ = tx.send(outcome);

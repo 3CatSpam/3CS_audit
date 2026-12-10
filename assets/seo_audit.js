@@ -329,7 +329,7 @@
           text: snippet(node.nodeValue), fg: hex(fg), bg: hex(bg),
           ratio: Math.round(ratio * 100) / 100, need: need,
           size: Math.round(size * 10) / 10, weight: parseInt(st.fontWeight, 10) || 400,
-          detail: hex(fg) + ' text on ' + hex(bg) + ' is ' + (Math.round(ratio * 100) / 100) + ':1, needs ' + need + ':1 (' + (large ? 'large' : 'normal') + ' text, ' + Math.round(size) + 'px) — ' + hint + '.'
+          detail: hex(fg) + ' text on ' + hex(bg) + ' is ' + (Math.round(ratio * 100) / 100) + ':1, needs ' + need + ':1 (' + (large ? 'large' : 'normal') + ' text, ' + Math.round(size) + 'px); ' + hint + '.'
         });
         contrastGroups[key] = issues[issues.length - 1];
         contrastGroups[key].count = 1;

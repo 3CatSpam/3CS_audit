@@ -46,7 +46,8 @@ Useful switches:
 
 ## Releases and updates
 
-1. Bump `version` in `Cargo.toml` and commit.
+1. Bump `version` in `Cargo.toml`, add a `## <version>` section to `CHANGELOG.md` and `CHANGELOG.fr.md`, and commit.
+   That section becomes the release notes and the app's "What's new" card.
 2. Tag and push: `git tag v0.6.0 && git push origin v0.6.0` (the tag must match `Cargo.toml`, or the workflow stops).
 3. `.github/workflows/release.yml` builds a universal macOS app and the Windows exe, then
    publishes the release with `3CS-Audit-macOS.zip` and `3CS-Audit-Windows.exe`.

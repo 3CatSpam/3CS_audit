@@ -67,21 +67,21 @@ pub fn check() -> Result<Option<Release>, String> {
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .call()
-        .map_err(|e| format!("Couldn't reach GitHub: {e}"))?;
+        .map_err(|e| tf!("Couldn't reach GitHub: {e}", "Impossible de joindre GitHub : {e}"))?;
     match resp.status().as_u16() {
         200 => {}
-        404 => return Err(format!("No published releases yet at github.com/{REPO}.")),
-        403 | 429 => return Err("GitHub's rate limit was hit; try again in a while.".into()),
-        s => return Err(format!("GitHub answered with status {s}.")),
+        404 => return Err(tf!("No published releases yet at github.com/{REPO}.", "Aucune version publiée pour l'instant sur github.com/{REPO}.")),
+        403 | 429 => return Err(t!("GitHub's rate limit was hit; try again in a while.", "Limite de requêtes GitHub atteinte ; réessayez plus tard.").into()),
+        s => return Err(tf!("GitHub answered with status {s}.", "GitHub a répondu avec le statut {s}.")),
     }
     let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
-    let v: Value = serde_json::from_str(&body).map_err(|e| format!("Unreadable release info: {e}"))?;
+    let v: Value = serde_json::from_str(&body).map_err(|e| tf!("Unreadable release info: {e}", "Informations de version illisibles : {e}"))?;
     parse_release(&v)
 }
 
 fn parse_release(v: &Value) -> Result<Option<Release>, String> {
     let tag = v["tag_name"].as_str().unwrap_or("");
-    let latest = parse_version(tag).ok_or_else(|| format!("The latest release tag ({tag}) isn't a version number."))?;
+    let latest = parse_version(tag).ok_or_else(|| tf!("The latest release tag ({tag}) isn't a version number.", "La dernière version publiée ({tag}) n'a pas un numéro de version valide."))?;
     let current = parse_version(VERSION).expect("Cargo version is semver");
     if latest <= current || v["draft"].as_bool() == Some(true) || v["prerelease"].as_bool() == Some(true) {
         return Ok(None);
@@ -89,7 +89,7 @@ fn parse_release(v: &Value) -> Result<Option<Release>, String> {
     let asset = v["assets"]
         .as_array()
         .and_then(|a| ASSET_ALIASES.iter().find_map(|name| a.iter().find(|a| a["name"].as_str() == Some(name))))
-        .ok_or_else(|| format!("Version {latest} is out, but it has no {ASSET} download yet."))?;
+        .ok_or_else(|| tf!("Version {latest} is out, but it has no {ASSET} download yet.", "La version {latest} est sortie, mais n'a pas encore de téléchargement {ASSET}."))?;
     Ok(Some(Release {
         version: latest,
         notes: v["body"].as_str().unwrap_or("").trim().to_string(),
@@ -102,11 +102,11 @@ fn parse_release(v: &Value) -> Result<Option<Release>, String> {
 
 fn download(rel: &Release, to: &Path) -> Result<(), String> {
     if !rel.asset_url.starts_with("https://github.com/") && !rel.asset_url.starts_with("https://objects.githubusercontent.com/") {
-        return Err("The download isn't hosted on GitHub; refusing it.".into());
+        return Err(t!("The download isn't hosted on GitHub; refusing it.", "Le téléchargement n'est pas hébergé sur GitHub ; il est refusé.").into());
     }
-    let mut resp = agent(Duration::from_secs(600)).get(&rel.asset_url).call().map_err(|e| format!("Download failed: {e}"))?;
+    let mut resp = agent(Duration::from_secs(600)).get(&rel.asset_url).call().map_err(|e| tf!("Download failed: {e}", "Échec du téléchargement : {e}"))?;
     if resp.status().as_u16() != 200 {
-        return Err(format!("Download failed (status {}).", resp.status().as_u16()));
+        return Err(tf!("Download failed (status {}).", "Échec du téléchargement (statut {}).", resp.status().as_u16()));
     }
     let mut bytes = Vec::with_capacity(rel.size as usize);
     resp.body_mut()
@@ -114,17 +114,17 @@ fn download(rel: &Release, to: &Path) -> Result<(), String> {
         .limit(500 << 20)
         .reader()
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("Download failed: {e}"))?;
+        .map_err(|e| tf!("Download failed: {e}", "Échec du téléchargement : {e}"))?;
     if rel.size > 0 && bytes.len() as u64 != rel.size {
-        return Err("The download is incomplete.".into());
+        return Err(t!("The download is incomplete.", "Le téléchargement est incomplet.").into());
     }
     if let Some(expected) = &rel.sha256 {
         let actual: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         if &actual != expected {
-            return Err("The download doesn't match the release's checksum; nothing was changed.".into());
+            return Err(t!("The download doesn't match the release's checksum; nothing was changed.", "Le téléchargement ne correspond pas à la somme de contrôle de la version ; rien n'a été modifié.").into());
         }
     }
-    std::fs::write(to, bytes).map_err(|e| format!("Couldn't save the update: {e}"))
+    std::fs::write(to, bytes).map_err(|e| tf!("Couldn't save the update: {e}", "Impossible d'enregistrer la mise à jour : {e}"))
 }
 
 /// What gets replaced: the .app bundle on macOS, the .exe on Windows.
@@ -135,7 +135,7 @@ pub fn install_target() -> Result<PathBuf, String> {
     {
         // …/3CS Audit.app/Contents/MacOS/3CS Audit
         let bundle = exe.ancestors().nth(3).map(Path::to_path_buf).filter(|p| p.extension().is_some_and(|e| e == "app"));
-        bundle.ok_or_else(|| "This copy isn't running from a .app bundle (a development build), so it can't update itself.".into())
+        bundle.ok_or_else(|| t!("This copy isn't running from a .app bundle (a development build), so it can't update itself.", "Cette copie ne tourne pas depuis un paquet .app (version de développement) : elle ne peut pas se mettre à jour.").into())
     }
     #[cfg(not(target_os = "macos"))]
     Ok(exe)
@@ -144,10 +144,10 @@ pub fn install_target() -> Result<PathBuf, String> {
 /// Downloads, verifies and swaps in the new version. Returns what to relaunch.
 pub fn install(rel: &Release) -> Result<PathBuf, String> {
     let target = install_target()?;
-    let dir = target.parent().ok_or("Unknown install folder")?.to_path_buf();
+    let dir = target.parent().ok_or(t!("Unknown install folder", "Dossier d'installation inconnu"))?.to_path_buf();
     let stage = dir.join(format!(".3cs-audit-update-{}", rel.version));
     let _ = std::fs::remove_dir_all(&stage);
-    std::fs::create_dir_all(&stage).map_err(|e| format!("Can't write to {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(&stage).map_err(|e| tf!("Can't write to {}: {e}", "Impossible d'écrire dans {} : {e}", dir.display()))?;
     let result = install_staged(rel, &target, &stage);
     let _ = std::fs::remove_dir_all(&stage);
     result.map(|()| target)
@@ -160,19 +160,19 @@ fn install_staged(rel: &Release, bundle: &Path, stage: &Path) -> Result<(), Stri
     let out = stage.join("unpacked");
     let ok = std::process::Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip).arg(&out).status().is_ok_and(|s| s.success());
     if !ok {
-        return Err("Couldn't unpack the update.".into());
+        return Err(t!("Couldn't unpack the update.", "Impossible de décompresser la mise à jour.").into());
     }
     let new_app = std::fs::read_dir(&out)
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
         .map(|e| e.path())
         .find(|p| p.extension().is_some_and(|e| e == "app"))
-        .ok_or("The update doesn't contain an app.")?;
+        .ok_or(t!("The update doesn't contain an app.", "La mise à jour ne contient pas d'application."))?;
     let old = stage.join("previous.app");
-    std::fs::rename(bundle, &old).map_err(|e| format!("Couldn't move the current app aside: {e}"))?;
+    std::fs::rename(bundle, &old).map_err(|e| tf!("Couldn't move the current app aside: {e}", "Impossible de déplacer l'application actuelle : {e}"))?;
     if let Err(e) = std::fs::rename(&new_app, bundle) {
         let _ = std::fs::rename(&old, bundle);
-        return Err(format!("Couldn't put the new app in place: {e}"));
+        return Err(tf!("Couldn't put the new app in place: {e}", "Impossible d'installer la nouvelle application : {e}"));
     }
     Ok(())
 }
@@ -184,10 +184,10 @@ fn install_staged(rel: &Release, exe: &Path, stage: &Path) -> Result<(), String>
     // Windows lets a running .exe be renamed but not overwritten.
     let old = old_exe_path(exe);
     let _ = std::fs::remove_file(&old);
-    std::fs::rename(exe, &old).map_err(|e| format!("Couldn't move the current app aside: {e}"))?;
+    std::fs::rename(exe, &old).map_err(|e| tf!("Couldn't move the current app aside: {e}", "Impossible de déplacer l'application actuelle : {e}"))?;
     if let Err(e) = std::fs::rename(&new_exe, exe).or_else(|_| std::fs::copy(&new_exe, exe).map(|_| ())) {
         let _ = std::fs::rename(&old, exe);
-        return Err(format!("Couldn't put the new app in place: {e}"));
+        return Err(tf!("Couldn't put the new app in place: {e}", "Impossible d'installer la nouvelle application : {e}"));
     }
     Ok(())
 }

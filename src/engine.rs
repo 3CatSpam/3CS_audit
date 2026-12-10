@@ -10,8 +10,6 @@ pub const AUDIT_SCRIPT: &str = include_str!(concat!(env!("OUT_DIR"), "/seo_audit
 #[cfg(not(target_os = "macos"))]
 pub use crate::fetch::Worker;
 
-const WEBKIT_DESCRIPTION: &str = "The page loads privately in an offscreen WebKit view and gets the same extended audit as the 3CS Browser: performance, accessibility, best practices, SEO and agentic browsing.";
-const FETCH_DESCRIPTION: &str = "The page is fetched directly (no browser engine) and checked against the 3CS Browser's audit: SEO, accessibility, best practices, agentic browsing and crawlability. Paint timings and other render-only metrics are marked as not measured.";
 
 /// macOS uses WebKit; `THREECS_ENGINE=fetch` switches it to the Windows engine for testing.
 pub fn uses_fetch() -> bool {
@@ -19,8 +17,9 @@ pub fn uses_fetch() -> bool {
 }
 
 /// One line for the welcome screen.
+/// A note for the start screen when the engine can't measure everything ("" otherwise).
 pub fn description() -> &'static str {
-    if uses_fetch() { FETCH_DESCRIPTION } else { WEBKIT_DESCRIPTION }
+    if uses_fetch() { t!(" Paint timings and other render-only metrics can't be measured here, so they are left out of the score.", " Les temps d'affichage et autres mesures de rendu ne peuvent pas être mesurés ici : ils ne comptent pas dans le score.") } else { "" }
 }
 
 /// On macOS either engine can run; the window drives both through the same calls.
@@ -72,7 +71,7 @@ impl Worker {
 pub fn normalize_target(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("Enter a domain such as example.com".into());
+        return Err(t!("Enter a domain such as example.com", "Saisissez un domaine comme example.com").into());
     }
     let candidate = if trimmed.contains("://") {
         trimmed.to_string()
@@ -87,10 +86,10 @@ pub fn normalize_target(raw: &str) -> Result<String, String> {
             || host.ends_with(".test");
         format!("{}://{trimmed}", if local { "http" } else { "https" })
     };
-    let parsed = url::Url::parse(&candidate).map_err(|_| format!("Not a valid address: {trimmed}"))?;
+    let parsed = url::Url::parse(&candidate).map_err(|_| tf!("Not a valid address: {trimmed}", "Adresse invalide : {trimmed}"))?;
     match parsed.scheme() {
         "http" | "https" | "file" => Ok(parsed.to_string()),
-        other => Err(format!("Can't audit {other}: addresses; use http, https or file")),
+        other => Err(tf!("Can't audit {other}: addresses; use http, https or file", "Impossible d'auditer les adresses {other}: ; utilisez http, https ou file")),
     }
 }
 

@@ -6,6 +6,8 @@
 // Without a console window on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[macro_use]
+mod i18n;
 mod app;
 mod engine;
 mod evaluator;
@@ -60,6 +62,10 @@ actions!(
         ClearRecent,
         CheckForUpdates,
         ToggleAutoUpdate,
+        UseSystemLanguage,
+        UseEnglish,
+        UseFrench,
+        WhatsNew,
     ]
 );
 
@@ -75,6 +81,14 @@ pub struct OpenRecent {
     pub index: usize,
 }
 
+/// Puts `text` on the clipboard and confirms with `toast`.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = audit, no_json)]
+pub struct CopyText {
+    pub text: String,
+    pub toast: String,
+}
+
 /// A past audit, kept for File ▸ Open Recent.
 #[derive(Clone)]
 pub struct Recent {
@@ -82,6 +96,40 @@ pub struct Recent {
     pub score: i64,
     /// Local copy of the audit, so it reopens offline.
     pub file: Option<PathBuf>,
+    /// Unix seconds when the audit ran (0: unknown).
+    pub at: u64,
+    pub critical: usize,
+    pub warnings: usize,
+    /// Page load time, when the engine measured it.
+    pub load_ms: Option<i64>,
+}
+
+impl Recent {
+    pub fn new(url: &str, file: Option<PathBuf>, audit: &Value, eval: &evaluator::Evaluation, at: u64) -> Self {
+        Self {
+            url: url.to_string(),
+            score: eval.score,
+            file,
+            at,
+            critical: eval.critical.len(),
+            warnings: eval.warnings.len(),
+            load_ms: evaluator::int(audit, "loadMS").filter(|&ms| ms > 0),
+        }
+    }
+
+    /// Entries saved before the stats were kept: read them from the saved audit.
+    fn backfill(mut self) -> Self {
+        let doc = self.file.as_ref().and_then(|f| fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        if let Some(doc) = doc {
+            let audit = doc.get("audit").cloned().unwrap_or(Value::Null);
+            if !audit.is_null() {
+                let at = doc.get("savedAt").and_then(Value::as_u64).unwrap_or(0);
+                let file = self.file.take();
+                self = Recent::new(&self.url, file, &audit, &evaluator::evaluate(&audit), at);
+            }
+        }
+        self
+    }
 }
 
 /// App-wide state the menus read: current view and recent audits.
@@ -92,6 +140,24 @@ pub struct Prefs {
     pub auto_update: bool,
     /// Unix seconds of the last update check.
     pub last_update_check: u64,
+    /// The chosen interface language; `None` follows the system.
+    pub lang: Option<i18n::Lang>,
+    /// The version that last ran, to notice updates.
+    pub last_version: Option<String>,
+    /// Show this version's changes on the start screen (once after an update, or on request).
+    pub whats_new: bool,
+}
+
+/// This version's entries from the bundled changelog, in the interface language.
+pub fn release_notes() -> Vec<String> {
+    let text = if i18n::fr() { include_str!("../CHANGELOG.fr.md") } else { include_str!("../CHANGELOG.md") };
+    let heading = format!("## {}", env!("CARGO_PKG_VERSION"));
+    text.lines()
+        .skip_while(|l| l.trim() != heading)
+        .skip(1)
+        .take_while(|l| !l.starts_with("## "))
+        .filter_map(|l| l.trim().strip_prefix("- ").map(String::from))
+        .collect()
 }
 
 impl Global for Prefs {}
@@ -131,11 +197,16 @@ impl Prefs {
             .map(|a| {
                 a.iter()
                     .filter_map(|r| {
-                        Some(Recent {
+                        let recent = Recent {
                             url: r.get("url")?.as_str()?.to_string(),
                             score: r.get("score")?.as_i64()?,
                             file: r.get("file").and_then(Value::as_str).map(PathBuf::from),
-                        })
+                            at: r.get("at").and_then(Value::as_u64).unwrap_or(0),
+                            critical: r.get("critical").and_then(Value::as_u64).unwrap_or(0) as usize,
+                            warnings: r.get("warnings").and_then(Value::as_u64).unwrap_or(0) as usize,
+                            load_ms: r.get("loadMS").and_then(Value::as_i64),
+                        };
+                        Some(if r.get("at").is_none() { recent.backfill() } else { recent })
                     })
                     .collect()
             })
@@ -145,6 +216,11 @@ impl Prefs {
             recent,
             auto_update: v.get("autoUpdate").and_then(Value::as_bool).unwrap_or(false),
             last_update_check: v.get("lastUpdateCheck").and_then(Value::as_u64).unwrap_or(0),
+            lang: v.get("lang").and_then(Value::as_str).and_then(i18n::Lang::from_code),
+            last_version: v.get("lastVersion").and_then(Value::as_str).map(String::from),
+            // A settings file from an older version means this launch follows an update;
+            // a fresh install has none and starts without the card.
+            whats_new: !v.is_null() && v.get("lastVersion").and_then(Value::as_str) != Some(env!("CARGO_PKG_VERSION")),
         }
     }
 
@@ -160,9 +236,14 @@ impl Prefs {
 
     pub fn save(&self) {
         let v = json!({
-            "recent": self.recent.iter().map(|r| json!({ "url": r.url, "score": r.score, "file": r.file })).collect::<Vec<_>>(),
+            "recent": self.recent.iter().map(|r| json!({
+                "url": r.url, "score": r.score, "file": r.file,
+                "at": r.at, "critical": r.critical, "warnings": r.warnings, "loadMS": r.load_ms,
+            })).collect::<Vec<_>>(),
             "autoUpdate": self.auto_update,
             "lastUpdateCheck": self.last_update_check,
+            "lang": self.lang.map(i18n::Lang::code),
+            "lastVersion": self.last_version,
         });
         let path = prefs_path();
         if let Some(dir) = path.parent() {
@@ -171,9 +252,9 @@ impl Prefs {
         let _ = fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
     }
 
-    pub fn remember(&mut self, url: &str, score: i64, file: Option<PathBuf>) {
-        self.recent.retain(|r| r.url != url);
-        self.recent.insert(0, Recent { url: url.to_string(), score, file });
+    pub fn remember(&mut self, recent: Recent) {
+        self.recent.retain(|r| r.url != recent.url);
+        self.recent.insert(0, recent);
         self.recent.truncate(12);
         self.save();
     }
@@ -182,11 +263,42 @@ impl Prefs {
 /// Installs the menus: the system menu bar on macOS, the in-window bar elsewhere.
 pub fn set_menus(cx: &mut App) {
     cx.set_menus(build_menus(cx));
+    #[cfg(target_os = "macos")]
+    register_window_menu();
     if menubar::enabled() {
         let menus = build_menus(cx);
         cx.set_global(menubar::InAppMenus(menus));
         cx.refresh_windows();
     }
+}
+
+/// Switches the interface language; open windows rebuild their text on the next frame.
+fn set_language(lang: Option<i18n::Lang>, cx: &mut App) {
+    let prefs = cx.global_mut::<Prefs>();
+    prefs.lang = lang;
+    prefs.save();
+    i18n::set(lang.unwrap_or_else(i18n::Lang::system));
+    set_menus(cx);
+    cx.refresh_windows();
+}
+
+/// GPUI only hands AppKit the window list menu when it is titled exactly "Window", so the
+/// French "Fenêtre" menu is registered here (AppKit then lists open windows in it).
+#[cfg(target_os = "macos")]
+fn register_window_menu() {
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::{MainThreadMarker, NSString};
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    let menu = app.mainMenu().and_then(|bar| bar.itemWithTitle(&NSString::from_str(WINDOW_MENU()))).and_then(|item| item.submenu());
+    if let Some(menu) = menu {
+        app.setWindowsMenu(Some(&menu));
+    }
+}
+
+#[allow(non_snake_case)]
+fn WINDOW_MENU() -> &'static str {
+    t!("Window", "Fenêtre")
 }
 
 /// File · Edit · View · Window · Help (after the app menu).
@@ -205,69 +317,80 @@ fn build_menus(cx: &App) -> Vec<Menu> {
         .map(|(i, r)| MenuItem::action(format!("{}  ·  {}", app::short_url(&r.url), r.score), OpenRecent { index: i }))
         .collect();
     if recent_items.is_empty() {
-        recent_items.push(MenuItem::action("No Recent Audits", gpui::NoAction).disabled(true));
+        recent_items.push(MenuItem::action(t!("No Recent Audits", "Aucun audit récent"), gpui::NoAction).disabled(true));
     } else {
         recent_items.push(MenuItem::separator());
-        recent_items.push(MenuItem::action("Clear Recent", ClearRecent));
+        recent_items.push(MenuItem::action(t!("Clear Recent", "Effacer les récents"), ClearRecent));
     }
 
     let mut app_items = vec![
-        MenuItem::action("About 3CS Audit", About),
-        MenuItem::action("Check for Updates…", CheckForUpdates),
-        MenuItem::action("Check for Updates Automatically", ToggleAutoUpdate).checked(prefs.auto_update),
+        MenuItem::action(t!("About 3CS Audit", "À propos de 3CS Audit"), About),
+        MenuItem::action(t!("Check for Updates…", "Rechercher des mises à jour…"), CheckForUpdates),
+        MenuItem::action(t!("Check for Updates Automatically", "Rechercher les mises à jour automatiquement"), ToggleAutoUpdate).checked(prefs.auto_update),
         MenuItem::separator(),
     ];
     if cfg!(target_os = "macos") {
         app_items.extend([
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action("Hide 3CS Audit", Hide),
-            MenuItem::action("Hide Others", HideOthers),
-            MenuItem::action("Show All", ShowAll),
+            MenuItem::action(t!("Hide 3CS Audit", "Masquer 3CS Audit"), Hide),
+            MenuItem::action(t!("Hide Others", "Masquer les autres"), HideOthers),
+            MenuItem::action(t!("Show All", "Tout afficher"), ShowAll),
             MenuItem::separator(),
         ]);
     }
-    app_items.push(MenuItem::action(if cfg!(target_os = "macos") { "Quit 3CS Audit" } else { "Exit" }, Quit));
+    app_items.push(MenuItem::action(if cfg!(target_os = "macos") { t!("Quit 3CS Audit", "Quitter 3CS Audit") } else { t!("Exit", "Quitter") }, Quit));
 
     vec![
         Menu::new("3CS Audit").items(app_items),
-        Menu::new("File").items([
-            MenuItem::action("New Audit", NewAudit),
-            MenuItem::action("Open Audit…", OpenAudit),
-            MenuItem::submenu(Menu::new("Open Recent").items(recent_items)),
+        Menu::new(t!("File", "Fichier")).items([
+            MenuItem::action(t!("New Audit", "Nouvel audit"), NewAudit),
+            MenuItem::action(t!("Open Audit…", "Ouvrir un audit…"), OpenAudit),
+            MenuItem::submenu(Menu::new(t!("Open Recent", "Ouvrir un audit récent")).items(recent_items)),
             MenuItem::separator(),
-            MenuItem::action("Run Audit", RunAudit),
-            MenuItem::action("Paste and Run Audit", PasteAndRun),
-            MenuItem::action("Re-run Audit", Rerun),
-            MenuItem::action("Stop", StopAudit),
+            MenuItem::action(t!("Run Audit", "Lancer l'audit"), RunAudit),
+            MenuItem::action(t!("Paste and Run Audit", "Coller et lancer l'audit"), PasteAndRun),
+            MenuItem::action(t!("Re-run Audit", "Relancer l'audit"), Rerun),
+            MenuItem::action(t!("Stop", "Arrêter"), StopAudit),
             MenuItem::separator(),
-            MenuItem::action("Save Audit…", SaveAudit),
-            MenuItem::action("Export Report…", ExportReport),
-            MenuItem::action("Copy Report", CopyReport),
-            MenuItem::action("Copy Upgrade Tips", CopyTips),
+            MenuItem::action(t!("Save Audit…", "Enregistrer l'audit…"), SaveAudit),
+            MenuItem::action(t!("Export Report…", "Exporter le rapport…"), ExportReport),
+            MenuItem::action(t!("Copy Report", "Copier le rapport"), CopyReport),
+            MenuItem::action(t!("Copy Upgrade Tips", "Copier les conseils"), CopyTips),
             MenuItem::separator(),
-            MenuItem::action("Open Audited Page in Browser", OpenPage),
+            MenuItem::action(t!("Open Audited Page in Browser", "Ouvrir la page auditée dans le navigateur"), OpenPage),
             MenuItem::separator(),
-            MenuItem::action("Close Window", CloseWindow),
+            MenuItem::action(t!("Close Window", "Fermer la fenêtre"), CloseWindow),
         ]),
-        Menu::new("Edit").items(vec![
-            MenuItem::action("Cut", input::Cut),
-            MenuItem::action("Copy", input::Copy),
-            MenuItem::action("Paste", input::Paste),
-            MenuItem::action("Select All", input::SelectAll),
+        Menu::new(t!("Edit", "Édition")).items(vec![
+            MenuItem::action(t!("Cut", "Couper"), input::Cut),
+            MenuItem::action(t!("Copy", "Copier"), input::Copy),
+            MenuItem::action(t!("Paste", "Coller"), input::Paste),
+            MenuItem::action(t!("Select All", "Tout sélectionner"), input::SelectAll),
         ]
         .into_iter()
-        .chain(cfg!(target_os = "macos").then(|| [MenuItem::separator(), MenuItem::action("Emoji & Symbols", input::ShowCharacterPalette)]).into_iter().flatten())),
-        Menu::new("View").items(
-            view_items
-                .into_iter()
-                .chain([MenuItem::separator(), MenuItem::action("Enter Full Screen", ToggleFullScreen)]),
+        .chain(cfg!(target_os = "macos").then(|| [MenuItem::separator(), MenuItem::action(t!("Emoji & Symbols", "Emoji et symboles"), input::ShowCharacterPalette)]).into_iter().flatten())),
+        Menu::new(t!("View", "Présentation")).items(
+            view_items.into_iter().chain([
+                MenuItem::separator(),
+                MenuItem::submenu(Menu::new(t!("Language", "Langue")).items([
+                    MenuItem::action(t!("Same as System", "Comme le système"), UseSystemLanguage).checked(prefs.lang.is_none()),
+                    MenuItem::separator(),
+                    MenuItem::action("English", UseEnglish).checked(prefs.lang == Some(i18n::Lang::English)),
+                    MenuItem::action("Français", UseFrench).checked(prefs.lang == Some(i18n::Lang::French)),
+                ])),
+                MenuItem::separator(),
+                MenuItem::action(t!("Enter Full Screen", "Passer en plein écran"), ToggleFullScreen),
+            ]),
         ),
-        Menu::new("Window").items([
-            MenuItem::action("Minimize", Minimize),
-            MenuItem::action("Zoom", Zoom),
+        Menu::new(WINDOW_MENU()).items([
+            MenuItem::action(t!("Minimize", "Placer dans le Dock"), Minimize),
+            MenuItem::action(t!("Zoom", "Réduire/agrandir"), Zoom),
         ]),
-        Menu::new("Help").items([MenuItem::action("Scoring Guide", ScoringGuide)]),
+        Menu::new(t!("Help", "Aide")).items([
+            MenuItem::action(t!("What's New in 3CS Audit", "Nouveautés de 3CS Audit"), WhatsNew),
+            MenuItem::action(t!("Scoring Guide", "Guide de notation"), ScoringGuide),
+        ]),
     ]
 }
 
@@ -326,6 +449,8 @@ fn open_window(cx: &mut App, initial: Option<String>) {
                 traffic_light_position: Some(point(px(16.), px(18.))),
             }),
             window_min_size: Some(size(px(860.), px(560.))),
+            // The app moves the window itself from its titlebar strips (see `title_drag_area`).
+            app_owns_titlebar_drag: cfg!(target_os = "macos") && !menubar::enabled(),
             ..Default::default()
         },
         |window, cx| cx.new(|cx| AuditApp::new(initial, window, cx)),
@@ -377,6 +502,15 @@ fn main() {
     });
     application.run(move |cx: &mut App| {
         cx.set_global(Prefs::load());
+        i18n::set(cx.global::<Prefs>().lang.unwrap_or_else(i18n::Lang::system));
+        {
+            let prefs = cx.global_mut::<Prefs>();
+            prefs.whats_new &= !release_notes().is_empty();
+            if prefs.last_version.as_deref() != Some(env!("CARGO_PKG_VERSION")) {
+                prefs.last_version = Some(env!("CARGO_PKG_VERSION").to_string());
+                prefs.save();
+            }
+        }
         bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &Hide, cx| cx.hide());
@@ -388,6 +522,9 @@ fn main() {
             prefs.save();
             set_menus(cx);
         });
+        cx.on_action(|_: &UseSystemLanguage, cx| set_language(None, cx));
+        cx.on_action(|_: &UseEnglish, cx| set_language(Some(i18n::Lang::English), cx));
+        cx.on_action(|_: &UseFrench, cx| set_language(Some(i18n::Lang::French), cx));
         cx.on_action(|_: &ClearRecent, cx| {
             let prefs = cx.global_mut::<Prefs>();
             prefs.recent.clear();

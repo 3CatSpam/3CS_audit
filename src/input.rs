@@ -25,6 +25,16 @@ actions!(
         SelectAll,
         Home,
         End,
+        SelectToHome,
+        SelectToEnd,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        DeleteWordLeft,
+        DeleteWordRight,
+        DeleteToHome,
+        DeleteToEnd,
         ShowCharacterPalette,
         Paste,
         Cut,
@@ -38,7 +48,7 @@ pub struct TextInput {
     pub accent: Hsla,
     focus_handle: FocusHandle,
     content: SharedString,
-    placeholder: SharedString,
+    pub placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -70,9 +80,57 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("end", End, ctx),
         KeyBinding::new(crate::platform_key("secondary-left"), Home, ctx),
         KeyBinding::new(crate::platform_key("secondary-right"), End, ctx),
+        KeyBinding::new("shift-home", SelectToHome, ctx),
+        KeyBinding::new("shift-end", SelectToEnd, ctx),
+        KeyBinding::new(crate::platform_key("secondary-shift-left"), SelectToHome, ctx),
+        KeyBinding::new(crate::platform_key("secondary-shift-right"), SelectToEnd, ctx),
+        KeyBinding::new("up", Home, ctx),
+        KeyBinding::new("down", End, ctx),
+        KeyBinding::new("shift-up", SelectToHome, ctx),
+        KeyBinding::new("shift-down", SelectToEnd, ctx),
         KeyBinding::new("enter", Submit, ctx),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, ctx),
+        // Word-wise editing: Ctrl+Backspace works everywhere, as in browsers.
+        KeyBinding::new("ctrl-backspace", DeleteWordLeft, ctx),
+        KeyBinding::new("ctrl-delete", DeleteWordRight, ctx),
     ]);
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([
+            KeyBinding::new("alt-left", WordLeft, ctx),
+            KeyBinding::new("alt-right", WordRight, ctx),
+            KeyBinding::new("alt-shift-left", SelectWordLeft, ctx),
+            KeyBinding::new("alt-shift-right", SelectWordRight, ctx),
+            KeyBinding::new("alt-backspace", DeleteWordLeft, ctx),
+            KeyBinding::new("alt-delete", DeleteWordRight, ctx),
+            KeyBinding::new("cmd-backspace", DeleteToHome, ctx),
+            KeyBinding::new("cmd-delete", DeleteToEnd, ctx),
+            // The system-wide Emacs keys of every macOS text field.
+            KeyBinding::new("ctrl-a", Home, ctx),
+            KeyBinding::new("ctrl-e", End, ctx),
+            KeyBinding::new("ctrl-k", DeleteToEnd, ctx),
+            KeyBinding::new("ctrl-h", Backspace, ctx),
+            KeyBinding::new("ctrl-d", Delete, ctx),
+        ]);
+    } else {
+        cx.bind_keys([
+            KeyBinding::new("ctrl-left", WordLeft, ctx),
+            KeyBinding::new("ctrl-right", WordRight, ctx),
+            KeyBinding::new("ctrl-shift-left", SelectWordLeft, ctx),
+            KeyBinding::new("ctrl-shift-right", SelectWordRight, ctx),
+        ]);
+    }
+}
+
+/// Word characters for word-wise moves and double-click: letters, digits and `_`, so in
+/// `https://www.example.com/path` the words are `https`, `www`, `example`, `com` and `path`.
+fn char_class(c: char) -> u8 {
+    if c.is_alphanumeric() || c == '_' {
+        2
+    } else if c.is_whitespace() {
+        0
+    } else {
+        1
+    }
 }
 
 impl TextInput {
@@ -143,6 +201,62 @@ impl TextInput {
         self.move_to(self.content.len(), window, cx);
     }
 
+    fn select_to_home(&mut self, _: &SelectToHome, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(0, window, cx);
+    }
+
+    fn select_to_end(&mut self, _: &SelectToEnd, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.content.len(), window, cx);
+    }
+
+    fn word_left(&mut self, _: &WordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        let from = if self.selected_range.is_empty() { self.cursor_offset() } else { self.selected_range.start };
+        self.move_to(previous_word_start(&self.content, from), window, cx);
+    }
+
+    fn word_right(&mut self, _: &WordRight, window: &mut Window, cx: &mut Context<Self>) {
+        let from = if self.selected_range.is_empty() { self.cursor_offset() } else { self.selected_range.end };
+        self.move_to(next_word_end(&self.content, from), window, cx);
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(previous_word_start(&self.content, self.cursor_offset()), window, cx);
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(next_word_end(&self.content, self.cursor_offset()), window, cx);
+    }
+
+    fn delete_word_left(&mut self, _: &DeleteWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        let to = previous_word_start(&self.content, self.cursor_offset());
+        self.delete_to(to, window, cx);
+    }
+
+    fn delete_word_right(&mut self, _: &DeleteWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        let to = next_word_end(&self.content, self.cursor_offset());
+        self.delete_to(to, window, cx);
+    }
+
+    fn delete_to_home(&mut self, _: &DeleteToHome, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_to(0, window, cx);
+    }
+
+    fn delete_to_end(&mut self, _: &DeleteToEnd, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_to(self.content.len(), window, cx);
+    }
+
+    /// Deletes the selection if there is one, otherwise from the cursor to `offset`.
+    fn delete_to(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            if offset == self.cursor_offset() {
+                window.play_system_bell();
+                return;
+            }
+            self.select_to(offset, window, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx)
+    }
+
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             let prev = self.previous_boundary(self.cursor_offset());
@@ -176,10 +290,21 @@ impl TextInput {
         self.is_selecting = true;
         window.request_virtual_keyboard();
 
-        if event.modifiers.shift {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+        let index = self.index_for_mouse_position(event.position);
+        if event.click_count >= 3 {
+            // Triple-click: the whole field (it's a single line).
+            self.is_selecting = false;
+            self.move_to(0, window, cx);
+            self.select_to(self.content.len(), window, cx);
+        } else if event.click_count == 2 {
+            self.is_selecting = false;
+            let word = word_range_at(&self.content, index);
+            self.move_to(word.start, window, cx);
+            self.select_to(word.end, window, cx);
+        } else if event.modifiers.shift {
+            self.select_to(index, window, cx);
         } else {
-            self.move_to(self.index_for_mouse_position(event.position), window, cx)
+            self.move_to(index, window, cx)
         }
     }
 
@@ -518,6 +643,50 @@ impl EntityInputHandler for TextInput {
     }
 }
 
+/// Start of the word before `offset`, skipping the spaces and punctuation in between.
+fn previous_word_start(text: &str, offset: usize) -> usize {
+    let before: Vec<(usize, char)> = text[..offset].char_indices().collect();
+    let mut i = before.len();
+    while i > 0 && char_class(before[i - 1].1) != 2 {
+        i -= 1;
+    }
+    while i > 0 && char_class(before[i - 1].1) == 2 {
+        i -= 1;
+    }
+    before.get(i).map_or(offset, |&(at, _)| at)
+}
+
+/// End of the word after `offset`, skipping the spaces and punctuation in between.
+fn next_word_end(text: &str, offset: usize) -> usize {
+    let mut chars = text[offset..].char_indices().peekable();
+    while chars.next_if(|&(_, c)| char_class(c) != 2).is_some() {}
+    while chars.next_if(|&(_, c)| char_class(c) == 2).is_some() {}
+    chars.peek().map_or(text.len(), |&(at, _)| offset + at)
+}
+
+/// The run of same-class characters (a word, punctuation or spaces) at `offset`.
+fn word_range_at(text: &str, offset: usize) -> Range<usize> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    if chars.is_empty() {
+        return 0..0;
+    }
+    // At the end of the text or of a word, take the character before the click.
+    let mut i = chars.iter().position(|&(at, _)| at >= offset).unwrap_or(chars.len());
+    if i == chars.len() || (i > 0 && char_class(chars[i].1) != 2 && char_class(chars[i - 1].1) == 2) {
+        i -= 1;
+    }
+    let class = char_class(chars[i].1);
+    let mut start = i;
+    while start > 0 && char_class(chars[start - 1].1) == class {
+        start -= 1;
+    }
+    let mut end = i + 1;
+    while end < chars.len() && char_class(chars[end].1) == class {
+        end += 1;
+    }
+    chars[start].0..chars.get(end).map_or(text.len(), |&(at, _)| at)
+}
+
 struct TextElement {
     input: Entity<TextInput>,
 }
@@ -711,6 +880,16 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::select_to_home))
+            .on_action(cx.listener(Self::select_to_end))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::delete_word_left))
+            .on_action(cx.listener(Self::delete_word_right))
+            .on_action(cx.listener(Self::delete_to_home))
+            .on_action(cx.listener(Self::delete_to_end))
             .on_action(cx.listener(Self::show_character_palette))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
@@ -736,5 +915,26 @@ impl Render for TextInput {
 impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_in_urls() {
+        let url = "https://www.example.com/path";
+        assert_eq!(previous_word_start(url, url.len()), 24);
+        assert_eq!(previous_word_start(url, 24), 20);
+        assert_eq!(previous_word_start(url, 3), 0);
+        assert_eq!(next_word_end(url, 0), 5);
+        assert_eq!(next_word_end(url, 5), 11);
+        assert_eq!(next_word_end(url, url.len()), url.len());
+        assert_eq!(&url[word_range_at(url, 14)], "example");
+        assert_eq!(&url[word_range_at(url, 19)], "example"); // just after the word
+        assert_eq!(&url[word_range_at(url, url.len())], "path");
+        assert_eq!(&url[word_range_at(url, 6)], "://");
+        assert_eq!(word_range_at("", 0), 0..0);
     }
 }

@@ -40,8 +40,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-            || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "3CS Audit ${TAG#v}" --generate-notes --verify-tag
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && exit 0
+          # Release notes are this version's CHANGELOG.md section (the app's update dialog shows them).
+          awk -v h="## ${TAG#v}" '$0 == h { f = 1; next } /^## / { f = 0 } f' CHANGELOG.md > notes.md
+          if grep -q '[^[:space:]]' notes.md; then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "3CS Audit ${TAG#v}" --notes-file notes.md --verify-tag
+          else
+            echo "::warning::CHANGELOG.md has no '## ${TAG#v}' section; using GitHub's generated notes."
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "3CS Audit ${TAG#v}" --generate-notes --verify-tag
+          fi
 
   macos:
     name: macOS (universal)

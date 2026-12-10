@@ -75,7 +75,7 @@ impl Worker {
                 *result.lock().unwrap() = Some(outcome);
                 done.store(true, Ordering::Release);
             })
-            .map_err(|e| format!("Couldn't start the audit: {e}"))?;
+            .map_err(|e| tf!("Couldn't start the audit: {e}", "Impossible de lancer l'audit : {e}"))?;
         Ok(w)
     }
 
@@ -89,7 +89,7 @@ impl Worker {
 
     pub fn run_audit(&self) -> oneshot::Receiver<Result<String, String>> {
         let (tx, rx) = oneshot::channel();
-        let outcome = self.result.lock().unwrap().take().unwrap_or_else(|| Err("The audit didn't finish in time.".into()));
+        let outcome = self.result.lock().unwrap().take().unwrap_or_else(|| Err(t!("The audit didn't finish in time.", "L'audit ne s'est pas terminé à temps.").into()));
         let _ = tx.send(outcome);
         rx
     }
@@ -151,7 +151,7 @@ fn probe(agent: &ureq::Agent, url: &Url, head: bool, timeout_ms: u64, read_body:
 fn fetch_page(agent: &ureq::Agent, url: &Url) -> Result<Page, String> {
     use ureq::ResponseExt as _;
     if url.scheme() == "file" {
-        let path = url.to_file_path().map_err(|_| "Not a local file".to_string())?;
+        let path = url.to_file_path().map_err(|_| t!("Not a local file", "Pas un fichier local").to_string())?;
         let bytes = std::fs::read(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
         return Ok(Page {
             url: url.clone(),
@@ -168,7 +168,7 @@ fn fetch_page(agent: &ureq::Agent, url: &Url) -> Result<Page, String> {
         .get(url.as_str())
         .header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
         .call()
-        .map_err(|e| format!("Couldn't load the page: {e}"))?;
+        .map_err(|e| tf!("Couldn't load the page: {e}", "Impossible de charger la page : {e}"))?;
     let ttfb = started.elapsed().as_millis() as i64;
     let final_url = Url::parse(&resp.get_uri().to_string()).unwrap_or_else(|_| url.clone());
     let headers = resp
@@ -176,7 +176,7 @@ fn fetch_page(agent: &ureq::Agent, url: &Url) -> Result<Page, String> {
         .iter()
         .map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
         .collect::<Vec<_>>();
-    let bytes = resp.body_mut().with_config().limit(20 << 20).read_to_vec().map_err(|e| format!("Couldn't read the page: {e}"))?;
+    let bytes = resp.body_mut().with_config().limit(20 << 20).read_to_vec().map_err(|e| tf!("Couldn't read the page: {e}", "Impossible de lire la page : {e}"))?;
     Ok(Page {
         redirected: final_url.as_str() != url.as_str(),
         url: final_url,
@@ -472,7 +472,7 @@ fn audit(target: &Url, progress: &AtomicU8, cancelled: &AtomicBool) -> Result<St
     progress.store(5, Ordering::Relaxed);
     let page = fetch_page(&agent, target)?;
     if cancelled.load(Ordering::Relaxed) {
-        return Err("Stopped.".into());
+        return Err(t!("Stopped.", "Arrêté.").into());
     }
     progress.store(40, Ordering::Relaxed);
     let doc = Doc::parse(&page.body);

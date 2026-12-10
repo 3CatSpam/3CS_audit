@@ -402,7 +402,7 @@ pub fn decode(s: &str) -> String {
                 "laquo" => Some("«"),
                 "raquo" => Some("»"),
                 "hellip" => Some("…"),
-                "mdash" => Some("—"),
+                "mdash" => Some("\u{2014}"),
                 "ndash" => Some("–"),
                 "copy" => Some("©"),
                 "reg" => Some("®"),

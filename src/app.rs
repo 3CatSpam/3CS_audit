@@ -10,7 +10,7 @@ use gpui::{
 use serde_json::Value;
 
 use crate::{
-    evaluator::{self, CATEGORY_HELP, CATEGORY_ORDER, Evaluation, b, dbl, i, int, is_true, obj, s},
+    evaluator::{self, CATEGORY_ORDER, Evaluation, b, dbl, i, int, is_true, obj, s},
     input::{Submitted, TextInput},
     theme::Theme,
     engine::{self, Worker},
@@ -49,16 +49,16 @@ impl View {
 
     pub fn title(self) -> &'static str {
         match self {
-            View::Overview => "Overview",
-            View::Issues => "Issues & Fixes",
+            View::Overview => t!("Overview", "Vue d'ensemble"),
+            View::Issues => t!("Issues & Fixes", "Problèmes et correctifs"),
             View::Performance => "Performance",
-            View::Crawl => "Crawlability",
-            View::Accessibility => "Accessibility",
-            View::Content => "Content & Keywords",
-            View::Links => "Links",
-            View::Privacy => "Privacy & Trackers",
-            View::Passed => "Passed Checks",
-            View::Guide => "Scoring Guide",
+            View::Crawl => t!("Crawlability", "Exploration"),
+            View::Accessibility => t!("Accessibility", "Accessibilité"),
+            View::Content => t!("Content & Keywords", "Contenu et mots-clés"),
+            View::Links => t!("Links", "Liens"),
+            View::Privacy => t!("Privacy & Trackers", "Confidentialité et traceurs"),
+            View::Passed => t!("Passed Checks", "Contrôles réussis"),
+            View::Guide => t!("Scoring Guide", "Guide de notation"),
         }
     }
 }
@@ -172,6 +172,8 @@ pub struct AuditApp {
     /// Accessibility view filter: all, contrast, name, label or alt.
     a11y_filter: &'static str,
     update_task: Option<Task<()>>,
+    /// `i18n::epoch()` the results' text was built in.
+    lang_epoch: u32,
 }
 
 /// The window's look: always the browser audit dashboard's.
@@ -212,13 +214,13 @@ fn num(n: i64) -> String {
 }
 
 fn grade(v: i64) -> &'static str {
-    if v >= 90 { "Good" } else if v >= 60 { "Needs work" } else { "Poor" }
+    if v >= 90 { t!("Good", "Bon") } else if v >= 60 { t!("Needs work", "À améliorer") } else { t!("Poor", "Faible") }
 }
 
 impl AuditApp {
     pub fn new(initial: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let accent = Theme::get().accent;
-        let input = cx.new(|cx| TextInput::new("Enter a site to audit — example.com", accent, cx));
+        let input = cx.new(|cx| TextInput::new(placeholder(), accent, cx));
         cx.subscribe_in(&input, window, |this, _, _: &Submitted, window, cx| this.start(window, cx)).detach();
         window.focus(&input.focus_handle(cx), cx);
         let mut this = Self {
@@ -233,6 +235,7 @@ impl AuditApp {
             toast_task: None,
             menu_bar: menubar::enabled().then(|| cx.new(|_| MenuBar::default())),
             a11y_filter: "all",
+            lang_epoch: crate::i18n::epoch(),
             update_task: None,
         };
         if cx.global::<Prefs>().auto_update_due() {
@@ -299,7 +302,7 @@ impl AuditApp {
         };
         self.worker = Some(worker);
         self.status = Status::Loading { url: url.clone(), progress: 0.0, started: Instant::now() };
-        window.set_window_title(&format!("Auditing {}…", short_url(&url)));
+        window.set_window_title(&tf!("Auditing {}…", "Audit de {}…", short_url(&url)));
         cx.notify();
 
         self.task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -331,7 +334,7 @@ impl AuditApp {
             }) else {
                 return;
             };
-            let outcome = rx.await.unwrap_or_else(|_| Err("The audit was interrupted.".into()));
+            let outcome = rx.await.unwrap_or_else(|_| Err(t!("The audit was interrupted.", "L'audit a été interrompu.").into()));
             #[cfg(target_os = "macos")]
             let outcome = match outcome {
                 Ok(json) => Ok(capture_shots(&this, cx, json).await),
@@ -346,7 +349,7 @@ impl AuditApp {
         let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
         // The first word: copied addresses often come with a trailing newline or text.
         let Some(target) = text.split_whitespace().next().map(str::to_string) else {
-            self.show_toast("The clipboard has no address to audit", cx);
+            self.show_toast(t!("The clipboard has no address to audit", "Le presse-papiers ne contient aucune adresse à auditer"), cx);
             return;
         };
         if self.is_busy() {
@@ -369,11 +372,11 @@ impl AuditApp {
     fn finish(&mut self, outcome: Result<String, String>, window: &mut Window, cx: &mut Context<Self>) {
         self.worker = None;
         self.task = None;
-        let parsed = outcome.and_then(|json| serde_json::from_str::<Value>(&json).map_err(|e| format!("Unreadable audit results: {e}")));
+        let parsed = outcome.and_then(|json| serde_json::from_str::<Value>(&json).map_err(|e| tf!("Unreadable audit results: {e}", "Résultats d'audit illisibles : {e}")));
         let audit = match parsed {
             Ok(a) if s(&a, "url").starts_with("http") || s(&a, "url").starts_with("file") => a,
             Ok(_) => {
-                self.status = Status::Failed("The page didn't load. Check the address and your connection, then try again.".into());
+                self.status = Status::Failed(t!("The page didn't load. Check the address and your connection, then try again.", "La page ne s'est pas chargée. Vérifiez l'adresse et votre connexion, puis réessayez.").into());
                 window.set_window_title("3CS Audit");
                 cx.notify();
                 return;
@@ -392,7 +395,7 @@ impl AuditApp {
         let copy = dir.join(format!("{}.3csaudit", file_stem_for(&url)));
         let saved = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&copy, audit_file_json(&audit, &at))).is_ok();
         let eval = evaluator::evaluate(&audit);
-        cx.global_mut::<Prefs>().remember(&url, eval.score, saved.then_some(copy));
+        cx.global_mut::<Prefs>().remember(crate::Recent::new(&url, saved.then_some(copy), &audit, &eval, at.unix()));
         let shots = decode_shots(&audit);
         self.show(AuditResult { audit, eval, at, opened_from: None, shots }, window, cx);
     }
@@ -400,7 +403,7 @@ impl AuditApp {
     /// Makes `result` the current audit (dropping forward history, like a browser).
     fn show(&mut self, result: AuditResult, window: &mut Window, cx: &mut Context<Self>) {
         let url = s(&result.audit, "url");
-        window.set_window_title(&format!("{} — {} · 3CS Audit", short_url(&url), result.eval.score));
+        window.set_window_title(&format!("{} · {} · 3CS Audit", short_url(&url), result.eval.score));
         self.input.update(cx, |i, cx| i.set_text(url, cx));
         if !self.history.is_empty() {
             self.history.truncate(self.position + 1);
@@ -417,8 +420,8 @@ impl AuditApp {
     /// Opens a saved `.3csaudit` file (or a bare audit JSON) without touching the network.
     pub fn load_file(&mut self, path: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
         let loaded = std::fs::read_to_string(path)
-            .map_err(|e| format!("Couldn't read {}: {e}", path.display()))
-            .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|_| format!("{} isn't a 3CS audit file.", path.display())))
+            .map_err(|e| tf!("Couldn't read {}: {e}", "Impossible de lire {} : {e}", path.display()))
+            .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|_| tf!("{} isn't a 3CS audit file.", "{} n'est pas un fichier d'audit 3CS.", path.display())))
             .and_then(|doc| {
                 let (audit, saved_at) = if doc.get("format").and_then(Value::as_str) == Some(AUDIT_FORMAT) {
                     (doc.get("audit").cloned().unwrap_or(Value::Null), doc.get("savedAt").and_then(Value::as_u64))
@@ -426,7 +429,7 @@ impl AuditApp {
                     (doc, None)
                 };
                 if s(&audit, "url").is_empty() {
-                    Err(format!("{} isn't a 3CS audit file.", path.display()))
+                    Err(tf!("{} isn't a 3CS audit file.", "{} n'est pas un fichier d'audit 3CS.", path.display()))
                 } else {
                     Ok((audit, saved_at))
                 }
@@ -452,7 +455,7 @@ impl AuditApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open Audit".into()),
+            prompt: Some(t!("Open Audit", "Ouvrir un audit").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
@@ -477,13 +480,27 @@ impl AuditApp {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = rx.await {
                 let message = match std::fs::write(&path, contents) {
-                    Ok(()) => format!("Saved {}", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
-                    Err(e) => format!("Couldn't save: {e}"),
+                    Ok(()) => tf!("Saved {}", "{} enregistré", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
+                    Err(e) => tf!("Couldn't save: {e}", "Échec de l'enregistrement : {e}"),
                 };
                 let _ = this.update(cx, |this, cx| this.show_toast(message, cx));
             }
         })
         .detach();
+    }
+
+    /// Back to the start screen. The audits stay in history, so Back returns to the last one.
+    fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        self.position = self.history.len();
+        self.status = Status::Idle;
+        self.input.update(cx, |i, cx| i.set_text("", cx));
+        window.set_window_title("3CS Audit");
+        cx.global_mut::<Prefs>().view = View::Overview;
+        set_menus(cx);
+        cx.notify();
     }
 
     fn go(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -496,7 +513,7 @@ impl AuditApp {
         let url = s(&self.history[self.position].audit, "url");
         let score = self.history[self.position].eval.score;
         self.input.update(cx, |i, cx| i.set_text(url.clone(), cx));
-        window.set_window_title(&format!("{} — {score} · 3CS Audit", short_url(&url)));
+        window.set_window_title(&format!("{} · {score} · 3CS Audit", short_url(&url)));
         cx.notify();
     }
 
@@ -504,7 +521,7 @@ impl AuditApp {
         let Some(r) = self.current() else { return };
         let text = if tips { evaluator::tips_markdown(&r.audit, &r.eval) } else { r.eval.report.clone() };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.show_toast(if tips { "Upgrade tips copied" } else { "Report copied" }, cx);
+        self.show_toast(if tips { t!("Upgrade tips copied", "Conseils copiés") } else { t!("Report copied", "Rapport copié") }, cx);
     }
 
     fn export_report(&mut self, cx: &mut Context<Self>) {
@@ -528,7 +545,7 @@ impl AuditApp {
             return;
         }
         if manual {
-            self.show_toast("Checking for updates…".to_string(), cx);
+            self.show_toast(t!("Checking for updates…", "Recherche de mises à jour…").to_string(), cx);
         }
         let check = cx.background_executor().spawn(async { updater::check() });
         self.update_task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -538,7 +555,7 @@ impl AuditApp {
                 gpui::BorrowAppContext::update_global::<Prefs, _>(cx, |p, _| p.mark_update_check());
                 match outcome {
                     Ok(Some(rel)) => this.offer_update(rel, window, cx),
-                    Ok(None) if manual => this.show_toast(format!("3CS Audit {} is the latest version.", crate::net::VERSION), cx),
+                    Ok(None) if manual => this.show_toast(tf!("3CS Audit {} is the latest version.", "3CS Audit {} est la dernière version.", crate::net::VERSION), cx),
                     Err(e) if manual => this.show_toast(e, cx),
                     _ => {}
                 }
@@ -547,20 +564,20 @@ impl AuditApp {
     }
 
     fn offer_update(&mut self, rel: updater::Release, window: &mut Window, cx: &mut Context<Self>) {
-        let mut detail = format!("You have {}. ", crate::net::VERSION);
-        detail.push_str(if rel.notes.is_empty() { "No release notes." } else { &rel.notes });
+        let mut detail = tf!("You have {}. ", "Vous avez la version {}. ", crate::net::VERSION);
+        detail.push_str(if rel.notes.is_empty() { t!("No release notes.", "Aucune note de version.") } else { &rel.notes });
         if detail.chars().count() > 600 {
             detail = detail.chars().take(600).collect::<String>() + "…";
         }
         let can_install = updater::install_target().is_ok();
-        let buttons: &[&str] = if can_install { &["Install and Restart", "Release Page", "Later"] } else { &["Release Page", "Later"] };
-        let answer = window.prompt(gpui::PromptLevel::Info, &format!("3CS Audit {} is available", rel.version), Some(&detail), buttons, cx);
+        let buttons: &[&str] = if can_install { &[t!("Install and Restart", "Installer et redémarrer"), t!("Release Page", "Page de la version"), t!("Later", "Plus tard")] } else { &[t!("Release Page", "Page de la version"), t!("Later", "Plus tard")] };
+        let answer = window.prompt(gpui::PromptLevel::Info, &tf!("3CS Audit {} is available", "3CS Audit {} est disponible", rel.version), Some(&detail), buttons, cx);
         self.update_task = Some(cx.spawn_in(window, async move |this, cx| {
             let Ok(choice) = answer.await else { return };
             let choice = if can_install { choice } else { choice + 1 };
             match choice {
                 0 => {
-                    let _ = this.update(cx, |this, cx| this.show_toast(format!("Downloading 3CS Audit {}…", rel.version), cx));
+                    let _ = this.update(cx, |this, cx| this.show_toast(tf!("Downloading 3CS Audit {}…", "Téléchargement de 3CS Audit {}…", rel.version), cx));
                     let install = cx.background_executor().spawn(async move { updater::install(&rel) });
                     let outcome = install.await;
                     let _ = this.update(cx, |this, cx| {
@@ -612,14 +629,19 @@ impl AuditApp {
         let mut side = div().w(px(248.)).flex_none().h_full().flex().flex_col().gap(px(18.)).pt(px(top)).px_4().pb_6();
         side = side.child(
             div()
+                .id("home")
                 .flex()
                 .items_center()
                 .gap_2()
+                .cursor_pointer()
+                .active(|s| s.opacity(0.7))
+                .tooltip(|_, cx| cx.new(|_| Tip(t!("Back to the start screen", "Retour à l'écran d'accueil"))).into())
+                .on_click(cx.listener(|this, _, window, cx| this.go_home(window, cx)))
                 // The mark is a light sketch, so it sits on a dark tile to show on the paper background.
                 .when_some(logo(), |row, logo| {
                     row.child(div().flex_none().size(px(24.)).rounded(px(6.)).bg(t.ink).p(px(2.)).child(gpui::img(logo).size_full()))
                 })
-                .child(eyebrow(t, "3CS SITE AUDIT")),
+                .child(eyebrow(t, t!("3CS SITE AUDIT", "AUDIT DE SITE 3CS"))),
         );
         if let Some(r) = self.current() {
             let score = r.eval.score;
@@ -639,11 +661,11 @@ impl AuditApp {
                             .flex()
                             .flex_col()
                             .min_w_0()
-                            .child(label(t, "OVERALL"))
+                            .child(label(t, t!("OVERALL", "GLOBAL")))
                             .child(div().font_family(t.display).text_size(px(18.)).child(grade(score)))
                             .child(div().text_xs().text_color(t.muted).truncate().child(short_url(&s(&r.audit, "url"))))
                             .child(div().text_xs().text_color(t.muted).child(if r.opened_from.is_some() {
-                                format!("Saved copy · {}", r.at.label())
+                                tf!("Saved copy · {}", "Copie enregistrée · {}", r.at.label())
                             } else {
                                 r.at.label()
                             })),
@@ -701,8 +723,8 @@ impl AuditApp {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(self.button(t, "copy-report", "Copy report", true).w_full().flex().justify_center().on_click(cx.listener(|this, _, _, cx| this.copy(false, cx))))
-                    .child(self.button(t, "copy-tips", "Copy tips", false).w_full().flex().justify_center().on_click(cx.listener(|this, _, _, cx| this.copy(true, cx)))),
+                    .child(self.button(t, "copy-report", t!("Copy report", "Copier le rapport"), true).w_full().flex().justify_center().on_click(cx.listener(|this, _, _, cx| this.copy(false, cx))))
+                    .child(self.button(t, "copy-tips", t!("Copy tips", "Copier les conseils"), false).w_full().flex().justify_center().on_click(cx.listener(|this, _, _, cx| this.copy(true, cx)))),
             );
         }
         side
@@ -725,17 +747,17 @@ impl AuditApp {
             .cursor_pointer()
             .hover(|s| s.border_color(t.accent))
             .active(|s| s.opacity(0.75))
-            .tooltip(|_, cx| cx.new(|_| Tip("Paste the copied address and run the audit")).into())
+            .tooltip(|_, cx| cx.new(|_| Tip(t!("Paste the copied address and run the audit", "Coller l'adresse copiée et lancer l'audit"))).into())
             .child(clipboard_icon(t))
             .on_click(cx.listener(|this, _, window, cx| this.paste_and_run(window, cx)));
         let action = if busy {
-            self.button(t, "stop", "Stop", false).on_click(cx.listener(|this, _, window, cx| this.stop(window, cx)))
+            self.button(t, "stop", t!("Stop", "Arrêter"), false).on_click(cx.listener(|this, _, window, cx| this.stop(window, cx)))
         } else {
-            self.button(t, "run", "Run audit", true).on_click(cx.listener(|this, _, window, cx| this.start(window, cx)))
+            self.button(t, "run", t!("Run audit", "Lancer l'audit"), true).on_click(cx.listener(|this, _, window, cx| this.start(window, cx)))
         };
         let mut bar = div().flex().items_center().gap_3().child(field).child(paste).child(action);
-        if !self.history.is_empty() && !busy {
-            bar = bar.child(self.button(t, "rerun", "Re-run", false).on_click(cx.listener(|this, _, window, cx| {
+        if self.current().is_some() && !busy {
+            bar = bar.child(self.button(t, "rerun", t!("Re-run", "Relancer"), false).on_click(cx.listener(|this, _, window, cx| {
                 if let Some(r) = this.current() {
                     let url = s(&r.audit, "url");
                     this.input.update(cx, |i, cx| i.set_text(url, cx));
@@ -762,23 +784,23 @@ impl AuditApp {
             .flex_wrap()
             .gap(px(10.))
             .child(if contrast_measured {
-                kpi(t, "Text checked", num(i(a, "contrastChecked")), None, Some("Visible text elements, up to 400".into()))
+                kpi(t, t!("Text checked", "Textes vérifiés"), num(i(a, "contrastChecked")), None, Some(t!("Visible text elements, up to 400", "Éléments de texte visibles, jusqu'à 400").into()))
             } else {
-                kpi(t, "Text checked", "n/a".into(), None, Some("needs a rendered page".into()))
+                kpi(t, t!("Text checked", "Textes vérifiés"), t!("n/a", "n/d").into(), None, Some(t!("needs a rendered page", "nécessite une page rendue").into()))
             })
             .child(if contrast_measured {
-                kpi(t, "Low contrast", num(low), Some(if low > 0 { t.bad } else { t.good }), Some(if pairs > 0 { format!("{pairs} colour pair{}", if pairs > 1 { "s" } else { "" }) } else { "WCAG AA".into() }))
+                kpi(t, t!("Low contrast", "Contraste faible"), num(low), Some(if low > 0 { t.bad } else { t.good }), Some(if pairs > 0 { tf!("{pairs} colour pair{}", "{pairs} paire{} de couleurs", if pairs > 1 { "s" } else { "" }) } else { "WCAG AA".into() }))
             } else {
-                kpi(t, "Low contrast", "n/a".into(), None, Some("needs a rendered page".into()))
+                kpi(t, t!("Low contrast", "Contraste faible"), t!("n/a", "n/d").into(), None, Some(t!("needs a rendered page", "nécessite une page rendue").into()))
             })
-            .child(kpi(t, "Missing names / labels", num(names as i64), Some(if names > 0 { t.warn } else { t.good }), Some("Buttons, links, fields".into())))
-            .child(kpi(t, "Images without alt", num(missing_alt), Some(if missing_alt > 0 { t.warn } else { t.good }), None));
+            .child(kpi(t, t!("Missing names / labels", "Noms / libellés manquants"), num(names as i64), Some(if names > 0 { t.warn } else { t.good }), Some(t!("Buttons, links, fields", "Boutons, liens, champs").into())))
+            .child(kpi(t, t!("Images without alt", "Images sans alt"), num(missing_alt), Some(if missing_alt > 0 { t.warn } else { t.good }), None));
 
-        let mut body = card(t, "Accessibility").child(kpis);
+        let mut body = card(t, t!("Accessibility", "Accessibilité")).child(kpis);
         if !items.is_empty() {
-            const KINDS: [(&str, &str); 5] = [("all", "All"), ("contrast", "Contrast"), ("name", "Names"), ("label", "Labels"), ("alt", "Images")];
+            let kinds: [(&str, &str); 5] = [("all", t!("All", "Tout")), ("contrast", t!("Contrast", "Contraste")), ("name", t!("Names", "Noms")), ("label", t!("Labels", "Libellés")), ("alt", "Images")];
             let mut seg = div().flex().p(px(3.)).rounded_full().bg(t.soft).border_1().border_color(t.line);
-            for (k, title) in KINDS.into_iter().filter(|(k, _)| *k == "all" || count(k) > 0) {
+            for (k, title) in kinds.into_iter().filter(|(k, _)| *k == "all" || count(k) > 0) {
                 let n = if k == "all" { items.len() } else { count(k) };
                 let on = self.a11y_filter == k;
                 seg = seg.child(
@@ -800,9 +822,9 @@ impl AuditApp {
                 );
             }
             let note = if r.shots.iter().any(Option::is_some) {
-                "Highlighted in red on each screenshot"
+                t!("Highlighted in red on each screenshot", "Encadré en rouge sur chaque capture")
             } else if engine::uses_fetch() {
-                "Screenshots need a rendered page (macOS app)"
+                t!("Screenshots need a rendered page (macOS app)", "Les captures nécessitent une page rendue (app macOS)")
             } else {
                 ""
             };
@@ -810,8 +832,8 @@ impl AuditApp {
         }
         let shown: Vec<&Value> = items.iter().filter(|i| self.a11y_filter == "all" || s(i, "kind") == self.a11y_filter).collect();
         if shown.is_empty() {
-            let checked = if contrast_measured { format!(" Contrast was checked on {} text elements.", num(i(a, "contrastChecked"))) } else { String::new() };
-            body = body.child(empty(t, &format!("No element-level accessibility problems found.{checked}")));
+            let checked = if contrast_measured { tf!(" Contrast was checked on {} text elements.", " Le contraste a été vérifié sur {} éléments de texte.", num(i(a, "contrastChecked"))) } else { String::new() };
+            body = body.child(empty(t, &tf!("No element-level accessibility problems found.{checked}", "Aucun problème d'accessibilité trouvé sur les éléments.{checked}")));
         }
         for (idx, item) in shown.into_iter().enumerate() {
             let shot = int(item, "shot").and_then(|n| r.shots.get(n as usize).cloned().flatten());
@@ -823,8 +845,8 @@ impl AuditApp {
     fn status_line(&self, t: &Theme) -> Option<Div> {
         match &self.status {
             Status::Idle => None,
-            Status::Loading { url, progress, .. } => Some(progress_card(t, &format!("Loading {}…", short_url(url)), "Opening the page privately (no cookies or history kept).", *progress)),
-            Status::Measuring { url } => Some(progress_card(t, &format!("Measuring {}…", short_url(url)), "Running the 3CS audit: vitals, accessibility, robots.txt, sitemap, headers and internal links.", 1.0)),
+            Status::Loading { url, progress, .. } => Some(progress_card(t, &tf!("Loading {}…", "Chargement de {}…", short_url(url)), "", *progress)),
+            Status::Measuring { url } => Some(progress_card(t, &tf!("Measuring {}…", "Mesure de {}…", short_url(url)), t!("Running the 3CS audit: vitals, accessibility, robots.txt, sitemap, headers and internal links.", "Audit 3CS en cours : signaux web, accessibilité, robots.txt, sitemap, en-têtes et liens internes."), 1.0)),
             Status::Failed(e) => Some(
                 t.surface(div())
                     .p_4()
@@ -832,7 +854,7 @@ impl AuditApp {
                     .gap_3()
                     .items_center()
                     .child(dot(t.bad))
-                    .child(div().flex().flex_col().child(div().font_family(t.display).text_size(px(17.)).child("Audit unavailable")).child(div().text_sm().text_color(t.muted).child(e.clone()))),
+                    .child(div().flex().flex_col().child(div().font_family(t.display).text_size(px(17.)).child(t!("Audit unavailable", "Audit indisponible"))).child(div().text_sm().text_color(t.muted).child(e.clone()))),
             ),
         }
     }
@@ -848,6 +870,18 @@ impl Render for AuditApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme(window, cx);
         let view = cx.global::<Prefs>().view;
+        if self.lang_epoch != crate::i18n::epoch() {
+            // The language changed: issues, tips and the report are written at evaluation time.
+            self.lang_epoch = crate::i18n::epoch();
+            self.input.update(cx, |i, _| i.placeholder = placeholder().into());
+            for r in &mut self.history {
+                r.eval = evaluator::evaluate(&r.audit);
+            }
+            if let Some(r) = self.current() {
+                let title = format!("{} · {} · 3CS Audit", short_url(&s(&r.audit, "url")), r.eval.score);
+                window.set_window_title(&title);
+            }
+        }
         self.input.update(cx, |i, _| i.accent = t.accent);
 
         let mut main = div().flex_1().min_w_0().h_full().flex().flex_col().gap_4().pt(px(22.)).px(px(30.));
@@ -880,7 +914,7 @@ impl Render for AuditApp {
                                             .font_family(t.display)
                                             .text_size(px(32.))
                                             .truncate()
-                                            .child(nonempty(&s(&r.audit, "title"), "Untitled page")),
+                                            .child(nonempty(&s(&r.audit, "title"), t!("Untitled page", "Page sans titre"))),
                                     ),
                             )
                             .child(div().text_xs().text_color(t.muted).child(short_url(&s(&r.audit, "url")))),
@@ -926,8 +960,21 @@ impl Render for AuditApp {
             .on_action(cx.listener(|this, _: &Forward, window, cx| this.go(1, window, cx)))
             .on_action(cx.listener(|this, a: &ShowView, _, cx| this.set_view(a.view, cx)))
             .on_action(cx.listener(|this, _: &ScoringGuide, _, cx| this.set_view(View::Guide, cx)))
+            .on_action(cx.listener(|this, _: &crate::WhatsNew, window, cx| {
+                cx.global_mut::<Prefs>().whats_new = true;
+                if this.current().is_some() {
+                    this.go_home(window, cx);
+                } else {
+                    cx.global_mut::<Prefs>().view = View::Overview;
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| this.check_for_updates(true, window, cx)))
             .on_action(cx.listener(|this, _: &About, _, cx| this.show_toast(format!("3CS Audit {}", env!("CARGO_PKG_VERSION")), cx)))
+            .on_action(cx.listener(|this, a: &CopyText, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(a.text.clone()));
+                this.show_toast(a.toast.clone(), cx);
+            }))
             .on_action(cx.listener(|this, a: &OpenRecent, window, cx| {
                 // The saved copy opens instantly and offline; Re-run fetches a fresh one.
                 if let Some(r) = cx.global::<Prefs>().recent.get(a.index).cloned() {
@@ -966,6 +1013,13 @@ impl Render for AuditApp {
             root = root.child(bar.clone());
         }
         root = root.child(div().flex().flex_1().min_h_0().child(sidebar).child(main));
+        // macOS: the titlebar is drawn by the app, so the empty strips along the top move the
+        // window, and a double-click there zooms (or minimizes) as set in System Settings.
+        if cfg!(target_os = "macos") && self.menu_bar.is_none() {
+            root = root
+                .child(title_drag_area("titlebar-side").left_0().w(px(248.)).h(px(46.)))
+                .child(title_drag_area("titlebar-main").left(px(248.)).right_0().h(px(20.)));
+        }
         if let Some(toast) = &self.toast {
             root = root.child(
                 div().absolute().bottom(px(20.)).left_0().right_0().flex().justify_center().child(
@@ -978,6 +1032,18 @@ impl Render for AuditApp {
 }
 
 // ---- widgets -------------------------------------------------------------------------
+
+/// An invisible stretch of the macOS titlebar: drag to move the window, double-click to zoom.
+fn title_drag_area(id: &'static str) -> gpui::Stateful<Div> {
+    div().id(id).absolute().top_0().on_mouse_down(gpui::MouseButton::Left, |e, window, cx| {
+        if e.click_count >= 2 {
+            window.titlebar_double_click();
+        } else {
+            window.start_window_move();
+        }
+        cx.stop_propagation();
+    })
+}
 
 fn nonempty(v: &str, fallback: &str) -> String {
     if v.trim().is_empty() { fallback.to_string() } else { v.to_string() }
@@ -1081,7 +1147,7 @@ fn progress_card(t: &Theme, title: &str, note: &str, progress: f64) -> Div {
         .flex_col()
         .gap_2()
         .child(div().font_family(t.display).text_size(px(19.)).child(title.to_string()))
-        .child(div().text_color(t.muted).child(note.to_string()))
+        .when(!note.is_empty(), |el| el.child(div().text_color(t.muted).child(note.to_string())))
         .child(bar(t, progress.clamp(0.05, 1.0) as f32, t.accent))
 }
 
@@ -1164,7 +1230,7 @@ fn check_row(t: &Theme, ok: Option<bool>, label: &str, detail: Option<String>) -
         Some(false) => t.bad,
         None => t.faint,
     };
-    row(t, color, label.to_string(), detail, Some(match ok { Some(true) => "✓".into(), Some(false) => "✗".into(), None => "n/a".into() }))
+    row(t, color, label.to_string(), detail, Some(match ok { Some(true) => "✓".into(), Some(false) => "✗".into(), None => t!("n/a", "n/d").into() }))
 }
 
 fn empty(t: &Theme, text: &str) -> Div {
@@ -1188,14 +1254,14 @@ fn gauge(t: &Theme, label: &str, value: Option<f64>, unit: &str, good: f64, poor
             .flex()
             .flex_col()
             .gap_2()
-            .child(head.child(div().font_family(t.display).text_size(px(22.)).child("n/a")))
+            .child(head.child(div().font_family(t.display).text_size(px(22.)).child(t!("n/a", "n/d"))))
             .child(div().h(px(8.)).rounded_full().bg(t.track))
-            .child(div().text_xs().text_color(t.faint).child(if engine::uses_fetch() { "Needs a rendered page" } else { "Not exposed by WebKit for this page" }));
+            .child(div().text_xs().text_color(t.faint).child(if engine::uses_fetch() { t!("Needs a rendered page", "Nécessite une page rendue") } else { t!("Not exposed by WebKit for this page", "Non fourni par WebKit pour cette page") }));
     };
     let state = if v <= good { t.good } else if v <= poor { t.warn } else { t.bad };
     let shown = if unit == "ms" { format!("{} ms", num(v.round() as i64)) } else { evaluator::fmt_f(v) };
     let pos = (v / max).clamp(0.01, 0.99) as f32;
-    let goal = if unit == "ms" { format!("Good ≤ {} ms · Poor > {} ms", num(good as i64), num(poor as i64)) } else { format!("Good ≤ {good} · Poor > {poor}") };
+    let goal = if unit == "ms" { tf!("Good ≤ {} ms · Poor > {} ms", "Bon ≤ {} ms · Faible > {} ms", num(good as i64), num(poor as i64)) } else { tf!("Good ≤ {good} · Poor > {poor}", "Bon ≤ {good} · Faible > {poor}") };
     col(div(), 180.)
         .flex()
         .flex_col()
@@ -1217,13 +1283,126 @@ fn gauge(t: &Theme, label: &str, value: Option<f64>, unit: &str, good: f64, poor
 
 // ---- views ---------------------------------------------------------------------------
 
+fn placeholder() -> &'static str {
+    t!("Enter a site to audit, e.g. example.com", "Saisissez un site à auditer, par ex. example.com")
+}
+
+/// This version's changes, shown once after an update and from Help ▸ What's New.
+fn whats_new(t: &Theme) -> Div {
+    let close = div()
+        .id("whats-new-close")
+        .flex_none()
+        .size(px(28.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(t.muted)
+        .cursor_pointer()
+        .hover(|s| s.bg(t.line.opacity(0.45)))
+        .tooltip(|_, cx| cx.new(|_| Tip(t!("Hide", "Masquer"))).into())
+        .on_click(|_, window, cx| {
+            cx.global_mut::<Prefs>().whats_new = false;
+            window.refresh();
+        })
+        .child("✕");
+    let mut card = t
+        .surface(div())
+        .p_5()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().font_family(t.display).text_size(px(20.)).child(tf!(
+                    "What's new in 3CS Audit {}",
+                    "Nouveautés de 3CS Audit {}",
+                    env!("CARGO_PKG_VERSION")
+                )))
+                .child(close),
+        );
+    for note in crate::release_notes() {
+        card = card.child(
+            div()
+                .flex()
+                .gap(px(10.))
+                .text_color(t.muted)
+                .child(div().flex_none().mt(px(8.)).size(px(6.)).rounded_full().bg(t.accent))
+                .child(div().flex_1().min_w_0().child(note)),
+        );
+    }
+    card
+}
+
+/// One past audit: score ring, address, when and what it found. Click to reopen it.
+fn recent_row(t: &Theme, index: usize, r: &crate::Recent) -> gpui::Stateful<Div> {
+    let mut facts = Vec::new();
+    if r.at > 0 {
+        facts.push(chrono_lite::Stamp::from_unix(r.at).label());
+    }
+    facts.push(match (r.critical, r.warnings) {
+        (0, 0) => t!("No issues", "Aucun problème").to_string(),
+        (c, w) => [
+            (c, if c == 1 { t!("critical", "critique") } else { t!("critical", "critiques") }),
+            (w, if w == 1 { t!("warning", "avertissement") } else { t!("warnings", "avertissements") }),
+        ]
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| format!("{n} {what}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    });
+    if let Some(ms) = r.load_ms {
+        facts.push(if ms >= 1000 { tf!("loads in {:.1} s", "chargée en {:.1} s", ms as f64 / 1000.0) } else { tf!("loads in {ms} ms", "chargée en {ms} ms") });
+    }
+    let reopen = if r.file.as_ref().is_some_and(|f| f.is_file()) { t!("Open", "Ouvrir") } else { t!("Re-run", "Relancer") };
+    let hover = t.line.opacity(0.45);
+    let accent = t.accent;
+    div()
+        .id(("recent", index))
+        .flex()
+        .items_center()
+        .gap_3()
+        .py(px(10.))
+        .px_2()
+        .rounded(px(12.))
+        .border_t_1()
+        .border_color(t.line)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .active(|s| s.opacity(0.8))
+        .on_click(move |_, window, cx| window.dispatch_action(Box::new(crate::OpenRecent { index }), cx))
+        .child(ring(t, r.score, 40., 4., 13.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(short_url(&r.url)))
+                .child(div().mt(px(1.)).text_size(px(12.5)).text_color(t.muted).truncate().child(facts.join(" · "))),
+        )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .items_end()
+                .child(div().text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(t.tone(r.score)).child(grade(r.score)))
+                .child(div().text_size(px(12.)).text_color(accent).child(format!("{reopen} ›"))),
+        )
+}
+
 fn welcome(t: &Theme, prefs: &Prefs) -> Div {
-    let mut recent = card(t, "Recent audits");
+    let mut recent = card(t, t!("Recent audits", "Audits récents"));
     if prefs.recent.is_empty() {
-        recent = recent.child(empty(t, "Audits you run show up here and under File ▸ Open Recent."));
+        recent = recent.child(empty(t, t!("Audits you run show up here and under File ▸ Open Recent.", "Vos audits apparaissent ici et dans Fichier ▸ Ouvrir un audit récent.")));
     } else {
-        for r in prefs.recent.iter().take(8) {
-            recent = recent.child(row(t, t.tone(r.score), short_url(&r.url), None, Some(r.score.to_string())));
+        for (index, r) in prefs.recent.iter().take(8).enumerate() {
+            recent = recent.child(recent_row(t, index, r));
         }
     }
     div()
@@ -1231,22 +1410,17 @@ fn welcome(t: &Theme, prefs: &Prefs) -> Div {
         .flex_col()
         .gap_4()
         .pt_6()
+        .when(prefs.whats_new, |el| el.child(whats_new(t)))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(eyebrow(t, "3CS BUILT-IN AUDIT"))
-                .child(div().font_family(t.display).text_size(px(38.)).child("Audit a website"))
+                .child(eyebrow(t, t!("3CS BUILT-IN AUDIT", "AUDIT INTÉGRÉ 3CS")))
+                .child(div().font_family(t.display).text_size(px(38.)).child(t!("Audit a website", "Auditer un site web")))
                 .child(div().text_color(t.muted).max_w(px(620.)).child(
-                    format!("Type an address above and press Return, or copy one and press the clipboard button to paste and run it at once. {}", engine::description()),
+                    tf!("Type an address above and press Return, or copy one and press the clipboard button to paste and run it at once.{}", "Saisissez une adresse ci-dessus et appuyez sur Entrée, ou copiez-en une et cliquez sur le bouton presse-papiers pour la coller et lancer l'audit directement.{}", engine::description()),
                 )),
-        )
-        .child(
-            grid(3)
-                .child(col(card(t, "Private").child(div().text_sm().text_color(t.muted).child("Nothing is stored: no cookies, cache or history survive the audit.")), 220.))
-                .child(col(card(t, "Local").child(div().text_sm().text_color(t.muted).child("No third-party service: only the audited site is contacted (page, robots.txt, sitemap, internal links). Update checks reach GitHub only when you ask, or if you turn on automatic checks.")), 220.))
-                .child(col(card(t, "Offline").child(div().text_sm().text_color(t.muted).child("Every audit is kept on this computer. Reopen it from Recent audits or File ▸ Open Recent without going online, or save it as a .3csaudit file.")), 220.)),
         )
         .child(recent)
 }
@@ -1265,7 +1439,7 @@ fn overview(t: &Theme, r: &AuditResult) -> AnyElement {
                 .items_center()
                 .gap_2()
                 .child(ring(t, *score, 84., 8., 25.))
-                .child(div().mt_1().font_weight(FontWeight::BOLD).text_center().child(name.to_string()))
+                .child(div().mt_1().font_weight(FontWeight::BOLD).text_center().child(evaluator::category_name(name)))
                 .child(div().text_xs().text_color(t.muted).child(grade(*score))),
         );
     }
@@ -1282,75 +1456,118 @@ fn overview(t: &Theme, r: &AuditResult) -> AnyElement {
         .flex_wrap()
         .gap_3()
         .child(if measured(a, "loadMS") {
-            kpi(t, "Load", format!("{} ms", num(load)), Some(if load <= 2500 { t.good } else { t.warn }), None)
+            kpi(t, t!("Load", "Chargement"), format!("{} ms", num(load)), Some(if load <= 2500 { t.good } else { t.warn }), None)
         } else {
-            kpi(t, "Load", "n/a".into(), None, Some("needs a rendered page".into()))
+            kpi(t, t!("Load", "Chargement"), t!("n/a", "n/d").into(), None, Some(t!("needs a rendered page", "nécessite une page rendue").into()))
         })
         .child(if measured(a, "transferKB") {
-            kpi(t, "Transfer", format!("{} KB", num(kb)), Some(if kb <= 2048 { t.good } else { t.warn }), None)
+            kpi(t, t!("Transfer", "Transfert"), tf!("{} KB", "{} Ko", num(kb)), Some(if kb <= 2048 { t.good } else { t.warn }), None)
         } else {
-            kpi(t, "HTML", format!("{} KB", num(kb)), None, Some("page only, not its files".into()))
+            kpi(t, "HTML", tf!("{} KB", "{} Ko", num(kb)), None, Some(t!("page only, not its files", "page seule, sans ses fichiers").into()))
         })
-        .child(kpi(t, "Requests", num(i(a, "resources")), Some(if i(a, "resources") <= 100 { t.good } else { t.warn }), None))
-        .child(kpi(t, "DOM nodes", num(i(a, "domNodes")), Some(if i(a, "domNodes") <= 1500 { t.good } else { t.warn }), None))
-        .child(kpi(t, "Words", num(i(a, "wordCount")), None, None))
-        .child(kpi(t, "Trackers", trackers.to_string(), Some(if trackers == 0 { t.good } else { t.bad }), None));
+        .child(kpi(t, t!("Requests", "Requêtes"), num(i(a, "resources")), Some(if i(a, "resources") <= 100 { t.good } else { t.warn }), None))
+        .child(kpi(t, t!("DOM nodes", "Nœuds DOM"), num(i(a, "domNodes")), Some(if i(a, "domNodes") <= 1500 { t.good } else { t.warn }), None))
+        .child(kpi(t, t!("Words", "Mots"), num(i(a, "wordCount")), None, None))
+        .child(kpi(t, t!("Trackers", "Traceurs"), trackers.to_string(), Some(if trackers == 0 { t.good } else { t.bad }), None));
 
-    let mut top = card(t, "Fix first");
+    let mut top = card(t, t!("Fix first", "À corriger en premier"));
     if e.critical.is_empty() && e.warnings.is_empty() {
-        top = top.child(empty(t, "Nothing to fix — every check passed."));
+        top = top.child(empty(t, t!("Nothing to fix: every check passed.", "Rien à corriger : tous les contrôles sont réussis.")));
     }
     for issue in e.critical.iter().take(5) {
-        top = top.child(row(t, t.bad, issue.clone(), tip_for(e, issue), None));
+        top = top.child(row(t, t.bad, issue.clone(), tip_for(e, issue).map(|f| format!("→ {f}")), None));
     }
     for issue in e.warnings.iter().take(6usize.saturating_sub(e.critical.len().min(5))) {
-        top = top.child(row(t, t.warn, issue.clone(), tip_for(e, issue), None));
+        top = top.child(row(t, t.warn, issue.clone(), tip_for(e, issue).map(|f| format!("→ {f}")), None));
     }
-    let summary = card(t, "Summary")
-        .child(row(t, t.bad, format!("{} critical", e.critical.len()), None, None))
-        .child(row(t, t.warn, format!("{} warnings", e.warnings.len()), None, None))
-        .child(row(t, t.good, format!("{} passed", e.passed.len()), None, None))
-        .child(row(t, t.accent, format!("{} upgrade tips", e.upgrade_tips.len()), None, None));
+    let summary = card(t, t!("Summary", "Résumé"))
+        .child(row(t, t.bad, tf!("{} critical", "{} critiques", e.critical.len()), None, None))
+        .child(row(t, t.warn, tf!("{} warnings", "{} avertissements", e.warnings.len()), None, None))
+        .child(row(t, t.good, tf!("{} passed", "{} réussis", e.passed.len()), None, None))
+        .child(row(t, t.accent, tf!("{} upgrade tips", "{} conseils d'amélioration", e.upgrade_tips.len()), None, None));
 
     div()
         .flex()
         .flex_col()
         .gap_4()
         .child(cats)
-        .child(card(t, "At a glance").child(kpis))
+        .child(card(t, t!("At a glance", "En un coup d'œil")).child(kpis))
         .child(grid(2).child(col(top, 420.)).child(col(summary, 240.)))
         .into_any_element()
 }
 
 fn tip_for(e: &Evaluation, issue: &str) -> Option<String> {
-    e.upgrade_tips.iter().find(|(i, _)| i == issue).map(|(_, tip)| format!("→ {tip}"))
+    e.upgrade_tips.iter().find(|(i, _)| i == issue).map(|(_, tip)| tip.clone())
+}
+
+/// A small button that copies `text` (via [`CopyText`], so the window shows a toast).
+fn copy_button(t: &Theme, id: impl Into<gpui::ElementId>, label: Option<&str>, tip: &'static str, text: String, toast: &str) -> gpui::Stateful<Div> {
+    let action = CopyText { text, toast: toast.to_string() };
+    let accent = t.accent;
+    let mut el = div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .h(px(28.))
+        .rounded_full()
+        .bg(t.card)
+        .border_1()
+        .border_color(t.line)
+        .cursor_pointer()
+        .hover(move |s| s.border_color(accent))
+        .active(|s| s.opacity(0.75))
+        .tooltip(move |_, cx| cx.new(|_| Tip(tip)).into())
+        .on_click(move |_, window, cx| window.dispatch_action(Box::new(action.clone()), cx))
+        .child(clipboard_icon(t));
+    el = match label {
+        Some(l) => el.px_3().child(div().text_size(px(12.)).font_weight(FontWeight::BOLD).text_color(t.muted).child(l.to_string())),
+        None => el.w(px(28.)),
+    };
+    el
+}
+
+/// "Issue" and its fix, as copied to the clipboard.
+fn issue_text(issue: &str, fix: Option<&str>) -> String {
+    match fix {
+        Some(fix) => tf!("{issue}\nFix: {fix}", "{issue}\nCorrectif : {fix}"),
+        None => issue.to_string(),
+    }
+}
+
+/// An Issues & Fixes card: a title with a "Copy all" button, then one row per issue with
+/// its own copy button.
+fn issue_card(t: &Theme, key: &'static str, title: &str, color: Hsla, items: &[(String, Option<String>)], none: &str) -> Div {
+    let heading = div().flex().items_center().justify_between().gap_3().child(div().font_family(t.display).text_size(px(19.)).child(title.to_string()));
+    let heading = if items.is_empty() {
+        heading
+    } else {
+        let all = items.iter().map(|(i, f)| format!("- {}", issue_text(i, f.as_deref()).replace('\n', "\n  "))).collect::<Vec<_>>().join("\n");
+        heading.child(copy_button(t, (key, usize::MAX), Some(t!("Copy all", "Tout copier")), t!("Copy every issue and fix in this section", "Copier tous les problèmes et correctifs de cette section"), format!("{title}\n{all}"), &tf!("{title} copied", "{title} copiés")))
+    };
+    let mut c = t.surface(div()).px_5().py(px(18.)).flex().flex_col().gap_3().min_w_0().child(heading);
+    if items.is_empty() {
+        c = c.child(empty(t, none));
+    }
+    for (n, (issue, fix)) in items.iter().enumerate() {
+        c = c.child(
+            row(t, color, issue.clone(), fix.as_ref().map(|f| format!("→ {f}")), None)
+                .child(copy_button(t, (key, n), None, t!("Copy this issue and its fix", "Copier ce problème et son correctif"), issue_text(issue, fix.as_deref()), t!("Issue copied", "Problème copié"))),
+        );
+    }
+    c
 }
 
 fn issues(t: &Theme, r: &AuditResult) -> AnyElement {
     let e = &r.eval;
-    let mut critical = card(t, &format!("Critical ({})", e.critical.len()));
-    if e.critical.is_empty() {
-        critical = critical.child(empty(t, "No critical issues."));
-    }
-    for issue in &e.critical {
-        critical = critical.child(row(t, t.bad, issue.clone(), tip_for(e, issue), None));
-    }
-    let mut warnings = card(t, &format!("Warnings ({})", e.warnings.len()));
-    if e.warnings.is_empty() {
-        warnings = warnings.child(empty(t, "No warnings."));
-    }
-    for issue in &e.warnings {
-        warnings = warnings.child(row(t, t.warn, issue.clone(), tip_for(e, issue), None));
-    }
+    let with_fix = |list: &[String]| list.iter().map(|i| (i.clone(), tip_for(e, i))).collect::<Vec<_>>();
+    let critical = issue_card(t, "copy-critical", &tf!("Critical ({})", "Critiques ({})", e.critical.len()), t.bad, &with_fix(&e.critical), t!("No critical issues.", "Aucun problème critique."));
+    let warnings = issue_card(t, "copy-warnings", &tf!("Warnings ({})", "Avertissements ({})", e.warnings.len()), t.warn, &with_fix(&e.warnings), t!("No warnings.", "Aucun avertissement."));
     let flagged: Vec<&String> = e.critical.iter().chain(&e.warnings).collect();
-    let extra: Vec<_> = e.upgrade_tips.iter().filter(|(i, _)| !flagged.contains(&i)).collect();
-    let mut more = card(t, "Other upgrade points");
-    if extra.is_empty() {
-        more = more.child(empty(t, "None."));
-    }
-    for (issue, tip) in extra {
-        more = more.child(row(t, t.accent, issue.clone(), Some(format!("→ {tip}")), None));
-    }
+    let extra: Vec<_> = e.upgrade_tips.iter().filter(|(i, _)| !flagged.contains(&i)).map(|(i, tip)| (i.clone(), Some(tip.clone()))).collect();
+    let more = issue_card(t, "copy-more", t!("Other upgrade points", "Autres points d'amélioration"), t.accent, &extra, t!("None.", "Aucun."));
     div().flex().flex_col().gap_4().child(critical).child(warnings).child(more).into_any_element()
 }
 
@@ -1365,7 +1582,7 @@ fn performance(t: &Theme, r: &AuditResult) -> AnyElement {
         .child(gauge(t, "TTFB", int(&v, "ttfb").map(|n| n as f64), "ms", 800., 1800., 3000.))
         .child(gauge(t, "CLS", dbl(&v, "cls"), "", 0.1, 0.25, 0.5));
 
-    let mut weight = card(t, "Page weight by type");
+    let mut weight = card(t, t!("Page weight by type", "Poids de la page par type"));
     let breakdown = obj(a, "resourceBreakdown");
     let mut items: Vec<(String, i64, f64)> = breakdown
         .iter()
@@ -1374,7 +1591,7 @@ fn performance(t: &Theme, r: &AuditResult) -> AnyElement {
     items.sort_by(|x, y| y.2.partial_cmp(&x.2).unwrap_or(std::cmp::Ordering::Equal).then(y.1.cmp(&x.1)));
     let max = items.iter().map(|i| i.2).fold(0.0, f64::max).max(1.0);
     if items.is_empty() {
-        weight = weight.child(empty(t, "No resource timing data."));
+        weight = weight.child(empty(t, t!("No resource timing data.", "Aucune donnée de chargement des ressources.")));
     }
     for (k, n, kb) in items {
         weight = weight.child(
@@ -1384,29 +1601,29 @@ fn performance(t: &Theme, r: &AuditResult) -> AnyElement {
                 .gap_3()
                 .child(div().w(px(80.)).text_sm().child(k))
                 .child(div().flex_1().child(bar(t, (kb / max) as f32, t.accent)))
-                .child(div().w(px(130.)).text_xs().text_color(t.muted).text_right().child(format!("{n} files · {} KB", evaluator::fmt_f((kb * 10.0).round() / 10.0)))),
+                .child(div().w(px(130.)).text_xs().text_color(t.muted).text_right().child(tf!("{n} files · {} KB", "{n} fichiers · {} Ko", evaluator::fmt_f((kb * 10.0).round() / 10.0)))),
         );
     }
 
-    let mut blocking = card(t, "Render-blocking in <head>");
+    let mut blocking = card(t, t!("Render-blocking in <head>", "Bloquant le rendu dans <head>"));
     let scripts = h.get("blockingScripts").and_then(Value::as_array).cloned().unwrap_or_default();
     let css = h.get("blockingCSS").and_then(Value::as_array).cloned().unwrap_or_default();
     if scripts.is_empty() && css.is_empty() {
-        blocking = blocking.child(empty(t, "Nothing blocks the first render."));
+        blocking = blocking.child(empty(t, t!("Nothing blocks the first render.", "Rien ne bloque le premier rendu.")));
     }
     for sitem in scripts.iter().take(10) {
-        blocking = blocking.child(row(t, t.warn, s(sitem, "u"), Some("script".into()), dbl(sitem, "kb").map(|k| format!("{} KB", evaluator::fmt_f(k)))));
+        blocking = blocking.child(row(t, t.warn, s(sitem, "u"), Some("script".into()), dbl(sitem, "kb").map(|k| tf!("{} KB", "{} Ko", evaluator::fmt_f(k)))));
     }
     for c in css.iter().take(10) {
-        blocking = blocking.child(row(t, t.warn, s(c, "u"), Some("stylesheet".into()), dbl(c, "kb").map(|k| format!("{} KB", evaluator::fmt_f(k)))));
+        blocking = blocking.child(row(t, t.warn, s(c, "u"), Some("stylesheet".into()), dbl(c, "kb").map(|k| tf!("{} KB", "{} Ko", evaluator::fmt_f(k)))));
     }
 
-    let lazy = card(t, "Loading hints")
-        .child(row(t, if i(&h, "belowEager") == 0 { t.good } else { t.warn }, "Below-the-fold images loaded eagerly", None, Some(i(&h, "belowEager").to_string())))
-        .child(row(t, if i(&h, "aboveLazy") == 0 { t.good } else { t.warn }, "Above-the-fold images lazy-loaded", None, Some(i(&h, "aboveLazy").to_string())))
-        .child(row(t, if i(&h, "iframesEager") + i(&h, "videosEager") == 0 { t.good } else { t.warn }, "Eager iframes / videos below the fold", None, Some((i(&h, "iframesEager") + i(&h, "videosEager")).to_string())))
-        .child(row(t, t.accent, "Lazy images", None, Some(i(&h, "lazyTotal").to_string())))
-        .child(row(t, match b(&h, "compressed") { Some(true) => t.good, Some(false) => t.bad, None => t.faint }, "HTML compression", dbl(&h, "htmlKB").map(|k| format!("{} KB of HTML", evaluator::fmt_f(k))), Some(match b(&h, "compressed") { Some(true) => "on".into(), Some(false) => "off".into(), None => "n/a".into() })));
+    let lazy = card(t, t!("Loading hints", "Chargement différé"))
+        .child(row(t, if i(&h, "belowEager") == 0 { t.good } else { t.warn }, t!("Below-the-fold images loaded eagerly", "Images sous la ligne de flottaison chargées immédiatement"), None, Some(i(&h, "belowEager").to_string())))
+        .child(row(t, if i(&h, "aboveLazy") == 0 { t.good } else { t.warn }, t!("Above-the-fold images lazy-loaded", "Images au-dessus de la ligne de flottaison en lazy-loading"), None, Some(i(&h, "aboveLazy").to_string())))
+        .child(row(t, if i(&h, "iframesEager") + i(&h, "videosEager") == 0 { t.good } else { t.warn }, t!("Eager iframes / videos below the fold", "Iframes / vidéos chargées immédiatement sous la ligne de flottaison"), None, Some((i(&h, "iframesEager") + i(&h, "videosEager")).to_string())))
+        .child(row(t, t.accent, t!("Lazy images", "Images en lazy-loading"), None, Some(i(&h, "lazyTotal").to_string())))
+        .child(row(t, match b(&h, "compressed") { Some(true) => t.good, Some(false) => t.bad, None => t.faint }, t!("HTML compression", "Compression HTML"), dbl(&h, "htmlKB").map(|k| tf!("{} KB of HTML", "{} Ko de HTML", evaluator::fmt_f(k))), Some(match b(&h, "compressed") { Some(true) => "on".into(), Some(false) => "off".into(), None => t!("n/a", "n/d").into() })));
 
     div()
         .flex()
@@ -1421,8 +1638,8 @@ fn performance(t: &Theme, r: &AuditResult) -> AnyElement {
 fn crawl(t: &Theme, r: &AuditResult) -> AnyElement {
     let x = Value::Object(obj(&r.audit, "extras").clone());
     if !is_true(&x, "net") {
-        let note = if is_true(&x, "timedOut") { "Network checks timed out after 25 s." } else { "Network checks are only available for http(s) pages." };
-        return card(t, "Crawlability").child(empty(t, note)).into_any_element();
+        let note = if is_true(&x, "timedOut") { t!("Network checks timed out after 25 s.", "Les contrôles réseau ont expiré après 25 s.") } else { t!("Network checks are only available for http(s) pages.", "Les contrôles réseau ne sont disponibles que pour les pages http(s).") };
+        return card(t, t!("Crawlability", "Exploration")).child(empty(t, note)).into_any_element();
     }
     let robots = Value::Object(obj(&x, "robots").clone());
     let sitemap = Value::Object(obj(&x, "sitemap").clone());
@@ -1432,49 +1649,49 @@ fn crawl(t: &Theme, r: &AuditResult) -> AnyElement {
     let state = s(&robots, "state");
     let blocked = s(&robots, "blockedBy");
     let mut rob = card(t, "robots.txt")
-        .child(check_row(t, Some(state == "ok"), "robots.txt found", Some(if state.is_empty() { "unknown".into() } else { state.clone() })))
-        .child(check_row(t, if state == "ok" { Some(blocked.is_empty()) } else { None }, "Allows this page", (!blocked.is_empty()).then(|| format!("Disallow: {blocked}"))));
+        .child(check_row(t, Some(state == "ok"), t!("robots.txt found", "robots.txt trouvé"), Some(if state.is_empty() { "unknown".into() } else { state.clone() })))
+        .child(check_row(t, if state == "ok" { Some(blocked.is_empty()) } else { None }, t!("Allows this page", "Autorise cette page"), (!blocked.is_empty()).then(|| format!("Disallow: {blocked}"))));
     let sitemaps = robots.get("sitemaps").and_then(Value::as_array).cloned().unwrap_or_default();
-    rob = rob.child(check_row(t, if state == "ok" { Some(!sitemaps.is_empty()) } else { None }, "Declares a sitemap", sitemaps.first().and_then(|v| v.as_str()).map(String::from)));
+    rob = rob.child(check_row(t, if state == "ok" { Some(!sitemaps.is_empty()) } else { None }, t!("Declares a sitemap", "Déclare un sitemap"), sitemaps.first().and_then(|v| v.as_str()).map(String::from)));
     let ai = robots.get("ai").and_then(Value::as_array).cloned().unwrap_or_default();
     for bot in ai {
-        rob = rob.child(row(t, if is_true(&bot, "blocked") { t.warn } else { t.good }, format!("AI crawler: {}", s(&bot, "b")), None, Some(if is_true(&bot, "blocked") { "blocked".into() } else { "allowed".into() })));
+        rob = rob.child(row(t, if is_true(&bot, "blocked") { t.warn } else { t.good }, tf!("AI crawler: {}", "Robot d'IA : {}", s(&bot, "b")), None, Some(if is_true(&bot, "blocked") { "blocked".into() } else { "allowed".into() })));
     }
 
     let sm = card(t, "Sitemap")
-        .child(check_row(t, Some(is_true(&sitemap, "found")), "Sitemap found", is_true(&sitemap, "found").then(|| format!("{} · {} URLs{}", s(&sitemap, "url"), num(i(&sitemap, "count")), if is_true(&sitemap, "index") { " (index)" } else { "" }))))
-        .child(check_row(t, b(&sitemap, "includesPage"), "Lists this page", None));
+        .child(check_row(t, Some(is_true(&sitemap, "found")), t!("Sitemap found", "Sitemap trouvé"), is_true(&sitemap, "found").then(|| tf!("{} · {} URLs{}", "{} · {} URL{}", s(&sitemap, "url"), num(i(&sitemap, "count")), if is_true(&sitemap, "index") { t!(" (index)", " (index)") } else { "" }))))
+        .child(check_row(t, b(&sitemap, "includesPage"), t!("Lists this page", "Liste cette page"), None));
 
     let hd = if headers.is_null() {
-        card(t, "Security headers").child(empty(t, "The headers request failed."))
+        card(t, t!("Security headers", "En-têtes de sécurité")).child(empty(t, t!("The headers request failed.", "La requête des en-têtes a échoué.")))
     } else {
-        card(t, "Security headers")
+        card(t, t!("Security headers", "En-têtes de sécurité"))
             .child(check_row(t, Some(is_true(&headers, "hsts")), "Strict-Transport-Security", None))
             .child(check_row(t, Some(is_true(&headers, "csp")), "Content-Security-Policy", None))
             .child(check_row(t, Some(is_true(&headers, "nosniff")), "X-Content-Type-Options: nosniff", None))
-            .child(check_row(t, Some(is_true(&headers, "frame")), "Clickjacking protection", None))
+            .child(check_row(t, Some(is_true(&headers, "frame")), t!("Clickjacking protection", "Protection contre le clickjacking"), None))
             .child(check_row(t, Some(is_true(&headers, "referrer")), "Referrer-Policy", None))
-            .child(check_row(t, Some(!is_true(&headers, "noindexHeader")), "No noindex in X-Robots-Tag", None))
-            .child(row(t, t.accent, "Server", None, Some(nonempty(&s(&headers, "server"), "—"))))
-            .child(row(t, t.accent, "Encoding", None, Some(nonempty(&s(&headers, "encoding"), "none"))))
+            .child(check_row(t, Some(!is_true(&headers, "noindexHeader")), t!("No noindex in X-Robots-Tag", "Pas de noindex dans X-Robots-Tag"), None))
+            .child(row(t, t.accent, t!("Server", "Serveur"), None, Some(nonempty(&s(&headers, "server"), "-"))))
+            .child(row(t, t.accent, t!("Encoding", "Encodage"), None, Some(nonempty(&s(&headers, "encoding"), t!("none", "aucun")))))
     };
 
-    let mut br = card(t, "Internal links")
+    let mut br = card(t, t!("Internal links", "Liens internes"))
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .gap_3()
-                .child(kpi(t, "Checked", format!("{} / {}", i(&broken, "checked"), i(&broken, "total")), None, None))
-                .child(kpi(t, "Broken", i(&broken, "brokenCount").to_string(), Some(if i(&broken, "brokenCount") == 0 { t.good } else { t.bad }), None))
-                .child(kpi(t, "No response", i(&broken, "unreachableCount").to_string(), Some(if i(&broken, "unreachableCount") == 0 { t.good } else { t.warn }), None))
-                .child(kpi(t, "Redirects", i(&broken, "redirectCount").to_string(), Some(if i(&broken, "redirectCount") == 0 { t.good } else { t.warn }), None)),
+                .child(kpi(t, t!("Checked", "Vérifiés"), format!("{} / {}", i(&broken, "checked"), i(&broken, "total")), None, None))
+                .child(kpi(t, t!("Broken", "Cassés"), i(&broken, "brokenCount").to_string(), Some(if i(&broken, "brokenCount") == 0 { t.good } else { t.bad }), None))
+                .child(kpi(t, t!("No response", "Sans réponse"), i(&broken, "unreachableCount").to_string(), Some(if i(&broken, "unreachableCount") == 0 { t.good } else { t.warn }), None))
+                .child(kpi(t, t!("Redirects", "Redirections"), i(&broken, "redirectCount").to_string(), Some(if i(&broken, "redirectCount") == 0 { t.good } else { t.warn }), None)),
         );
     for l in broken.get("broken").and_then(Value::as_array).cloned().unwrap_or_default() {
         br = br.child(row(t, t.bad, s(&l, "u"), None, Some(i(&l, "s").to_string())));
     }
     for l in broken.get("unreachable").and_then(Value::as_array).cloned().unwrap_or_default() {
-        br = br.child(row(t, t.warn, s(&l, "u"), Some("no response".into()), None));
+        br = br.child(row(t, t.warn, s(&l, "u"), Some(t!("no response", "sans réponse").into()), None));
     }
     for l in broken.get("redirects").and_then(Value::as_array).cloned().unwrap_or_default() {
         br = br.child(row(t, t.warn, s(&l, "u"), Some(format!("→ {}", s(&l, "to"))), None));
@@ -1502,27 +1719,27 @@ fn content(t: &Theme, r: &AuditResult) -> AnyElement {
             .when(ok, |el| el.bg(t.good.opacity(0.18)))
             .child(format!("{} {label}", if ok { "✓" } else { "✗" }))
     };
-    let keywords = card(t, "Main keyword")
-        .child(div().font_family(t.display).text_size(px(22.)).child(nonempty(&primary, "—")))
+    let keywords = card(t, t!("Main keyword", "Mot-clé principal"))
+        .child(div().font_family(t.display).text_size(px(22.)).child(nonempty(&primary, "-")))
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .child(place("Title", "inTitle"))
+                .child(place(t!("Title", "Titre"), "inTitle"))
                 .child(place("H1", "inH1"))
                 .child(place("Description", "inDescription"))
                 .child(place("URL", "inUrl"))
-                .child(place("First 100 words", "inFirst100")),
+                .child(place(t!("First 100 words", "100 premiers mots"), "inFirst100")),
         )
-        .when(is_true(&ki, "stuffed"), |el| el.child(row(t, t.bad, "Possible keyword stuffing", Some("The main keyword is over 4.5% of the words.".into()), None)));
+        .when(is_true(&ki, "stuffed"), |el| el.child(row(t, t.bad, t!("Possible keyword stuffing", "Bourrage de mots-clés possible"), Some(t!("The main keyword is over 4.5% of the words.", "Le mot-clé principal dépasse 4,5 % des mots.").into()), None)));
 
     let list = |title: &str, key: &str| {
         let mut c = card(t, title);
         let items = ki.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
         let max = items.iter().filter_map(|x| dbl(x, "p")).fold(0.0, f64::max).max(0.1);
         if items.is_empty() {
-            c = c.child(empty(t, "—"));
+            c = c.child(empty(t, "-"));
         }
         for x in items {
             c = c.child(
@@ -1538,19 +1755,19 @@ fn content(t: &Theme, r: &AuditResult) -> AnyElement {
         c
     };
 
-    let meta = card(t, "Page basics")
-        .child(row(t, if s(a, "title").is_empty() { t.bad } else { t.good }, "Title", Some(nonempty(&s(a, "title"), "missing")), Some(s(a, "title").chars().count().to_string())))
-        .child(row(t, if s(a, "description").is_empty() { t.bad } else { t.good }, "Meta description", Some(nonempty(&s(a, "description"), "missing")), Some(s(a, "description").chars().count().to_string())))
-        .child(row(t, if s(a, "canonical").is_empty() { t.warn } else { t.good }, "Canonical", Some(nonempty(&s(a, "canonical"), "missing")), None))
-        .child(row(t, if s(a, "lang").is_empty() { t.warn } else { t.good }, "Language", Some(nonempty(&s(a, "lang"), "missing")), None))
-        .child(row(t, t.accent, "Words", None, Some(num(i(&ki, "totalWords").max(i(a, "wordCount"))))))
-        .child(row(t, t.accent, "Structured data (JSON-LD)", None, Some(i(a, "structuredData").to_string())))
-        .child(row(t, if s(&ki, "metaKeywords").is_empty() { t.faint } else { t.accent }, "Meta keywords", Some(nonempty(&s(&ki, "metaKeywords"), "none")), None));
+    let meta = card(t, t!("Page basics", "Bases de la page"))
+        .child(row(t, if s(a, "title").is_empty() { t.bad } else { t.good }, t!("Title", "Titre"), Some(nonempty(&s(a, "title"), t!("missing", "manquant"))), Some(s(a, "title").chars().count().to_string())))
+        .child(row(t, if s(a, "description").is_empty() { t.bad } else { t.good }, t!("Meta description", "Meta description"), Some(nonempty(&s(a, "description"), t!("missing", "manquant"))), Some(s(a, "description").chars().count().to_string())))
+        .child(row(t, if s(a, "canonical").is_empty() { t.warn } else { t.good }, t!("Canonical", "URL canonique"), Some(nonempty(&s(a, "canonical"), t!("missing", "manquant"))), None))
+        .child(row(t, if s(a, "lang").is_empty() { t.warn } else { t.good }, t!("Language", "Langue"), Some(nonempty(&s(a, "lang"), t!("missing", "manquant"))), None))
+        .child(row(t, t.accent, t!("Words", "Mots"), None, Some(num(i(&ki, "totalWords").max(i(a, "wordCount"))))))
+        .child(row(t, t.accent, t!("Structured data (JSON-LD)", "Données structurées (JSON-LD)"), None, Some(i(a, "structuredData").to_string())))
+        .child(row(t, if s(&ki, "metaKeywords").is_empty() { t.faint } else { t.accent }, t!("Meta keywords", "Meta keywords"), Some(nonempty(&s(&ki, "metaKeywords"), t!("none", "aucun"))), None));
 
-    let mut outline = card(t, &format!("Heading outline ({})", i(a, "outlineTotal")));
+    let mut outline = card(t, &tf!("Heading outline ({})", "Plan des titres ({})", i(a, "outlineTotal")));
     let heads = a.get("outline").and_then(Value::as_array).cloned().unwrap_or_default();
     if heads.is_empty() {
-        outline = outline.child(empty(t, "No headings."));
+        outline = outline.child(empty(t, t!("No headings.", "Aucun titre.")));
     }
     for hd in heads {
         let level = i(&hd, "l").clamp(1, 6);
@@ -1570,7 +1787,7 @@ fn content(t: &Theme, r: &AuditResult) -> AnyElement {
         .flex_col()
         .gap_4()
         .child(grid(2).child(col(keywords, 320.)).child(col(meta, 320.)))
-        .child(grid(2).child(col(list("Top words", "topWords"), 320.)).child(col(list("Top phrases", "topPhrases"), 320.)))
+        .child(grid(2).child(col(list(t!("Top words", "Mots les plus fréquents"), "topWords"), 320.)).child(col(list(t!("Top phrases", "Expressions les plus fréquentes"), "topPhrases"), 320.)))
         .child(outline)
         .into_any_element()
 }
@@ -1578,49 +1795,49 @@ fn content(t: &Theme, r: &AuditResult) -> AnyElement {
 fn links(t: &Theme, r: &AuditResult) -> AnyElement {
     let li = Value::Object(obj(&r.audit, "linkIntel").clone());
     let regions = Value::Object(obj(&li, "regions").clone());
-    let internal = card(t, "Internal linking")
+    let internal = card(t, t!("Internal linking", "Maillage interne"))
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .gap_3()
-                .child(kpi(t, "Internal", num(i(&li, "internalTotal")), Some(if i(&li, "internalUnique") >= 3 { t.good } else { t.warn }), Some(format!("{} distinct", i(&li, "internalUnique")))))
-                .child(kpi(t, "In content", num(i(&regions, "content")), None, None))
-                .child(kpi(t, "Nav", num(i(&regions, "nav")), None, None))
-                .child(kpi(t, "Footer", num(i(&regions, "footer")), None, None)),
+                .child(kpi(t, t!("Internal", "Internes"), num(i(&li, "internalTotal")), Some(if i(&li, "internalUnique") >= 3 { t.good } else { t.warn }), Some(tf!("{} distinct", "{} distincts", i(&li, "internalUnique")))))
+                .child(kpi(t, t!("In content", "Dans le contenu"), num(i(&regions, "content")), None, None))
+                .child(kpi(t, t!("Nav", "Navigation"), num(i(&regions, "nav")), None, None))
+                .child(kpi(t, t!("Footer", "Pied de page"), num(i(&regions, "footer")), None, None)),
         )
-        .child(row(t, if is_true(&li, "breadcrumb") { t.good } else { t.faint }, "Breadcrumb", None, Some(if is_true(&li, "breadcrumb") { "yes".into() } else { "no".into() })))
-        .child(row(t, if is_true(&li, "linksHome") { t.good } else { t.warn }, "Links to home", None, Some(if is_true(&li, "linksHome") { "yes".into() } else { "no".into() })))
-        .child(row(t, t.accent, "Average path depth", None, Some(evaluator::fmt_f(dbl(&li, "internalAvgDepth").unwrap_or(0.0)))))
-        .child(row(t, if i(&li, "internalNofollow") == 0 { t.good } else { t.warn }, "Internal nofollow", None, Some(i(&li, "internalNofollow").to_string())));
+        .child(row(t, if is_true(&li, "breadcrumb") { t.good } else { t.faint }, t!("Breadcrumb", "Fil d'Ariane"), None, Some(if is_true(&li, "breadcrumb") { t!("yes", "oui").into() } else { t!("no", "non").into() })))
+        .child(row(t, if is_true(&li, "linksHome") { t.good } else { t.warn }, t!("Links to home", "Liens vers l'accueil"), None, Some(if is_true(&li, "linksHome") { t!("yes", "oui").into() } else { t!("no", "non").into() })))
+        .child(row(t, t.accent, t!("Average path depth", "Profondeur moyenne"), None, Some(evaluator::fmt_f(dbl(&li, "internalAvgDepth").unwrap_or(0.0)))))
+        .child(row(t, if i(&li, "internalNofollow") == 0 { t.good } else { t.warn }, t!("Internal nofollow", "Internes en nofollow"), None, Some(i(&li, "internalNofollow").to_string())));
     let top = |title: &str, key: &str| {
         let mut c = card(t, title);
         let items = li.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
         if items.is_empty() {
-            c = c.child(empty(t, "—"));
+            c = c.child(empty(t, "-"));
         }
         for x in items.iter().take(12) {
             c = c.child(row(t, t.accent, s(x, "k"), None, Some(format!("×{}", i(x, "n")))));
         }
         c
     };
-    let outbound = card(t, "Outbound links")
+    let outbound = card(t, t!("Outbound links", "Liens sortants"))
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .gap_3()
-                .child(kpi(t, "Outbound", num(i(&li, "externalTotal")), None, Some(format!("{} domains", i(&li, "externalDomains")))))
-                .child(kpi(t, "Followed", num(i(&li, "externalFollowed")), None, None))
-                .child(kpi(t, "Nofollow", num(i(&li, "externalNofollow")), None, None))
-                .child(kpi(t, "Sponsored / UGC", format!("{} / {}", i(&li, "externalSponsored"), i(&li, "externalUgc")), None, None)),
+                .child(kpi(t, t!("Outbound", "Sortants"), num(i(&li, "externalTotal")), None, Some(tf!("{} domains", "{} domaines", i(&li, "externalDomains")))))
+                .child(kpi(t, t!("Followed", "Suivis"), num(i(&li, "externalFollowed")), None, None))
+                .child(kpi(t, t!("Nofollow", "Nofollow"), num(i(&li, "externalNofollow")), None, None))
+                .child(kpi(t, t!("Sponsored / UGC", "Sponsorisés / UGC"), format!("{} / {}", i(&li, "externalSponsored"), i(&li, "externalUgc")), None, None)),
         );
     div()
         .flex()
         .flex_col()
         .gap_4()
         .child(grid(2).child(col(internal, 340.)).child(col(outbound, 340.)))
-        .child(grid(2).child(col(top("Most linked pages", "topTargets"), 320.)).child(col(top("Top outbound domains", "topDomains"), 320.)))
+        .child(grid(2).child(col(top(t!("Most linked pages", "Pages les plus liées"), "topTargets"), 320.)).child(col(top(t!("Top outbound domains", "Principaux domaines sortants"), "topDomains"), 320.)))
         .into_any_element()
 }
 
@@ -1630,19 +1847,19 @@ fn privacy(t: &Theme, r: &AuditResult) -> AnyElement {
     let mut names: Vec<String> = e.trackers.iter().map(|t| t.name.clone()).collect();
     names.sort();
     names.dedup();
-    let mut trackers = card(t, &format!("Trackers ({})", names.len()));
+    let mut trackers = card(t, &tf!("Trackers ({})", "Traceurs ({})", names.len()));
     if names.is_empty() {
-        trackers = trackers.child(empty(t, "No known trackers detected."));
+        trackers = trackers.child(empty(t, t!("No known trackers detected.", "Aucun traceur connu détecté.")));
     }
     for name in &names {
         let hits: Vec<_> = e.trackers.iter().filter(|t| &t.name == name).collect();
         let kinds = hits.iter().map(|h| h.kind.clone()).collect::<Vec<_>>().join(", ");
         trackers = trackers.child(row(t, t.bad, name.clone(), hits.first().map(|h| h.purpose.clone()).filter(|p| !p.is_empty()), Some(kinds)));
     }
-    let mut hosts = card(t, &format!("Third-party hosts ({})", i(a, "thirdPartyDomains")));
+    let mut hosts = card(t, &tf!("Third-party hosts ({})", "Hôtes tiers ({})", i(a, "thirdPartyDomains")));
     let list = a.get("thirdPartyHosts").and_then(Value::as_array).cloned().unwrap_or_default();
     if list.is_empty() {
-        hosts = hosts.child(empty(t, "None."));
+        hosts = hosts.child(empty(t, t!("None.", "Aucun.")));
     }
     for hst in list {
         let color = match s(&hst, "t").as_str() {
@@ -1653,22 +1870,22 @@ fn privacy(t: &Theme, r: &AuditResult) -> AnyElement {
         };
         let vendor = s(&hst, "v");
         let purpose = s(&hst, "p");
-        let detail = if vendor.is_empty() { "Unrecognised host (purpose unknown)".to_string() } else if purpose.is_empty() { vendor } else { format!("{vendor}: {purpose}") };
+        let detail = if vendor.is_empty() { t!("Unrecognised host (purpose unknown)", "Hôte inconnu (rôle inconnu)").to_string() } else if purpose.is_empty() { vendor } else { format!("{vendor}: {purpose}") };
         hosts = hosts.child(row(t, color, s(&hst, "h"), Some(detail), Some(format!("×{}", i(&hst, "n")))));
     }
     let storage = div()
         .flex()
         .flex_wrap()
         .gap_3()
-        .child(kpi(t, "Cookies", num(i(a, "cookieCount")), None, None))
-        .child(kpi(t, "localStorage keys", num(i(a, "localStorageKeys").max(0)), None, None))
-        .child(kpi(t, "Tracking requests", num(i(a, "trackingResources")), Some(if i(a, "trackingResources") == 0 { t.good } else { t.bad }), None))
-        .child(kpi(t, "Third parties", num(i(a, "thirdPartyDomains")), Some(if i(a, "thirdPartyDomains") <= 12 { t.good } else { t.warn }), None));
+        .child(kpi(t, t!("Cookies", "Cookies"), num(i(a, "cookieCount")), None, None))
+        .child(kpi(t, t!("localStorage keys", "Clés localStorage"), num(i(a, "localStorageKeys").max(0)), None, None))
+        .child(kpi(t, t!("Tracking requests", "Requêtes de suivi"), num(i(a, "trackingResources")), Some(if i(a, "trackingResources") == 0 { t.good } else { t.bad }), None))
+        .child(kpi(t, t!("Third parties", "Tiers"), num(i(a, "thirdPartyDomains")), Some(if i(a, "thirdPartyDomains") <= 12 { t.good } else { t.warn }), None));
     div()
         .flex()
         .flex_col()
         .gap_4()
-        .child(card(t, "Storage & requests").child(storage))
+        .child(card(t, t!("Storage & requests", "Stockage et requêtes")).child(storage))
         .child(trackers)
         .child(hosts)
         .into_any_element()
@@ -1747,7 +1964,7 @@ fn a11y_row(t: &Theme, item: &Value, shot: Option<std::sync::Arc<gpui::Image>>, 
             .text_xs()
             .text_center()
             .text_color(t.faint)
-            .child(if engine::uses_fetch() { "Screenshot needs a rendered page" } else { "Element could not be captured (off-screen, in a frame or hidden)" }),
+            .child(if engine::uses_fetch() { t!("Screenshot needs a rendered page", "La capture nécessite une page rendue") } else { t!("Element could not be captured (off-screen, in a frame or hidden)", "Élément impossible à capturer (hors écran, dans un cadre ou masqué)") }),
     };
     let fails = a11y_fails(item);
     let sev = div()
@@ -1759,14 +1976,14 @@ fn a11y_row(t: &Theme, item: &Value, shot: Option<std::sync::Arc<gpui::Image>>, 
         .font_weight(FontWeight::BOLD)
         .bg(gpui::rgb(if fails { 0xF6DEDD } else { 0xF7E9D3 }))
         .text_color(if fails { t.bad } else { gpui::rgb(0xA8701F).into() })
-        .child(if fails { "FAILS" } else { "WARNING" });
+        .child(if fails { t!("FAILS", "ÉCHEC") } else { t!("WARNING", "AVERTISSEMENT") });
     let mut text = div()
         .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
         .gap_2()
-        .child(div().flex().flex_wrap().items_center().gap_2().child(sev).child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).child(s(item, "label"))))
+        .child(div().flex().flex_wrap().items_center().gap_2().child(sev).child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).child(a11y_label(item))))
         .child(div().px(px(6.)).py(px(2.)).rounded(px(6.)).bg(t.soft).font_family(MONO).text_size(px(11.5)).text_color(t.muted).child(s(item, "sel")));
     let quote = s(item, "text");
     if !quote.is_empty() {
@@ -1801,25 +2018,25 @@ fn a11y_row(t: &Theme, item: &Value, shot: Option<std::sync::Arc<gpui::Image>>, 
                         .text_color(hex_color(&fg).unwrap_or(t.ink))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px((dbl(item, "size").unwrap_or(14.0) as f32).min(22.)))
-                        .child("Sample Aa"),
+                        .child(t!("Sample Aa", "Exemple Aa")),
                 )
-                .child(swatch(&fg, "text"))
-                .child(swatch(&bg, "background"))
+                .child(swatch(&fg, t!("text", "texte")))
+                .child(swatch(&bg, t!("background", "fond")))
                 .child(
                     div()
                         .flex()
                         .items_baseline()
                         .gap_1()
                         .child(div().font_family(t.display).text_size(px(20.)).text_color(t.bad).child(format!("{}:1", evaluator::fmt_f(dbl(item, "ratio").unwrap_or(0.0)))))
-                        .child(div().text_xs().text_color(t.muted).child(format!("needs {}:1", evaluator::fmt_f(dbl(item, "need").unwrap_or(4.5))))),
+                        .child(div().text_xs().text_color(t.muted).child(tf!("needs {}:1", "il faut {}:1", evaluator::fmt_f(dbl(item, "need").unwrap_or(4.5))))),
                 ),
         );
         let more = i(item, "count") - 1;
         if more > 0 {
-            text = text.child(div().text_xs().text_color(t.faint).child(format!("Same colours on {more} more element{}.", if more > 1 { "s" } else { "" })));
+            text = text.child(div().text_xs().text_color(t.faint).child(tf!("Same colours on {more} more element{}.", "Mêmes couleurs sur {more} autre{0} élément{0}.", if more > 1 { "s" } else { "" })));
         }
     }
-    text = text.child(div().text_color(t.muted).child(s(item, "detail")));
+    text = text.child(div().text_color(t.muted).child(a11y_detail(item)));
     div()
         .flex()
         .gap(px(18.))
@@ -1830,19 +2047,62 @@ fn a11y_row(t: &Theme, item: &Value, shot: Option<std::sync::Arc<gpui::Image>>, 
         .child(text)
 }
 
+/// Element findings carry English text from the audit script; French is rebuilt here so
+/// saved audits follow the language too.
+fn a11y_label(item: &Value) -> String {
+    let label = s(item, "label");
+    if !crate::i18n::fr() {
+        return label;
+    }
+    match label.as_str() {
+        "Low text contrast" => "Contraste de texte faible",
+        "Image without alt text" => "Image sans texte alternatif",
+        "Button without a name" => "Bouton sans nom",
+        "Link without a name" => "Lien sans nom",
+        "Form field without a label" => "Champ de formulaire sans libellé",
+        _ => return label,
+    }
+    .to_string()
+}
+
+fn a11y_detail(item: &Value) -> String {
+    let detail = s(item, "detail");
+    if !crate::i18n::fr() {
+        return detail;
+    }
+    match s(item, "label").as_str() {
+        "Low text contrast" => {
+            let (fg, bg) = (s(item, "fg"), s(item, "bg"));
+            let lum = |h: &str| hex_color(h).map(|c| c.to_rgb()).map(|c| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b);
+            let hint = if lum(&fg) > lum(&bg) { "éclaircissez le texte ou assombrissez le fond" } else { "assombrissez le texte ou éclaircissez le fond" };
+            format!(
+                "Texte {fg} sur {bg} : {}:1, il faut {}:1 ({} px) ; {hint}.",
+                evaluator::fmt_f(dbl(item, "ratio").unwrap_or(0.0)),
+                evaluator::fmt_f(dbl(item, "need").unwrap_or(4.5)),
+                dbl(item, "size").unwrap_or(0.0).round(),
+            )
+        }
+        "Image without alt text" => "Ajoutez alt=\"…\" pour décrire l'image, ou alt=\"\" si elle est décorative.".into(),
+        "Button without a name" => "Les lecteurs d'écran annoncent seulement « bouton ». Ajoutez un texte visible ou un aria-label.".into(),
+        "Link without a name" => "Les lecteurs d'écran annoncent seulement « lien ». Ajoutez un texte, un aria-label ou un texte alternatif à l'image qu'il contient.".into(),
+        "Form field without a label" => "Un placeholder n'est pas un libellé. Ajoutez un <label for> ou un aria-label.".into(),
+        _ => detail,
+    }
+}
+
 fn measured(a: &Value, key: &str) -> bool {
     !a.get("unmeasured").and_then(Value::as_array).is_some_and(|u| u.iter().any(|v| v.as_str() == Some(key)))
 }
 
 fn passed(t: &Theme, r: &AuditResult) -> AnyElement {
-    let mut c = card(t, &format!("Passed checks ({})", r.eval.passed.len()));
+    let mut c = card(t, &tf!("Passed checks ({})", "Contrôles réussis ({})", r.eval.passed.len()));
     for p in &r.eval.passed {
         c = c.child(row(t, t.good, p.clone(), None, None));
     }
     let mut col = div().flex().flex_col().gap_4().child(c);
     if !r.eval.unmeasured.is_empty() {
-        let mut n = card(t, &format!("Not measured ({})", r.eval.unmeasured.len())).child(
-            div().text_sm().text_color(t.muted).child("The quick engine reads the page without rendering it, so these are left out of the score: neither passed nor failed."),
+        let mut n = card(t, &tf!("Not measured ({})", "Non mesurés ({})", r.eval.unmeasured.len())).child(
+            div().text_sm().text_color(t.muted).child(t!("The quick engine reads the page without rendering it, so these are left out of the score: neither passed nor failed.", "Le moteur rapide lit la page sans l'afficher : ces contrôles ne comptent pas dans le score, ni réussis ni échoués.")),
         );
         for u in &r.eval.unmeasured {
             n = n.child(row(t, t.muted, u.clone(), None, None));
@@ -1853,16 +2113,13 @@ fn passed(t: &Theme, r: &AuditResult) -> AnyElement {
 }
 
 fn guide(t: &Theme) -> Div {
-    let mut c = card(t, "How the score works").child(div().text_sm().text_color(t.muted).child(
-        "The overall score is the average of five weighted categories. Critical groundwork weighs about 3×, cosmetic polish 1×, and near-misses earn half credit. Anything WebKit can't measure for a page never costs points.",
+    let mut c = card(t, t!("How the score works", "Comment le score est calculé")).child(div().text_sm().text_color(t.muted).child(
+        t!("The overall score is the average of five weighted categories. Critical groundwork weighs about 3×, cosmetic polish 1×, and near-misses earn half credit. Anything WebKit can't measure for a page never costs points.", "Le score global est la moyenne de cinq catégories pondérées. Les bases critiques comptent environ 3×, les finitions 1×, et les quasi-réussites rapportent la moitié des points. Ce que WebKit ne peut pas mesurer sur une page ne coûte jamais de points."),
     ));
-    for (name, help) in CATEGORY_ORDER.iter().zip(CATEGORY_HELP) {
-        c = c.child(row(t, t.accent, name.to_string(), Some(help.to_string()), None));
+    for (i, name) in CATEGORY_ORDER.iter().enumerate() {
+        c = c.child(row(t, t.accent, evaluator::category_name(name), Some(evaluator::category_help(i).to_string()), None));
     }
-    let themes = card(t, "Themes").child(div().text_sm().text_color(t.muted).child(
-        "Styles, palettes and appearance live in the Themes menu. Each style suggests a palette; pick any palette to override it, or choose “Style's suggestion” to follow the style again. Theme set by 3CatSpam (© @3CatSpam).",
-    ));
-    div().flex().flex_col().gap_4().child(c).child(themes)
+div().flex().flex_col().gap_4().child(c)
 }
 
 /// Tiny local-time stamp without pulling in a date crate.
@@ -1888,11 +2145,11 @@ pub mod chrono_lite {
         pub fn label(&self) -> String {
             let secs = SystemTime::now().duration_since(self.0).map(|d| d.as_secs()).unwrap_or(0);
             match secs {
-                0..=59 => "Audited just now".into(),
-                60..=3599 => format!("Audited {} min ago", secs / 60),
-                3600..=86_399 => format!("Audited {} h ago", secs / 3600),
-                86_400..=172_799 => "Audited yesterday".into(),
-                _ => format!("Audited {} days ago", secs / 86_400),
+                0..=59 => t!("Audited just now", "Audité à l'instant").into(),
+                60..=3599 => tf!("Audited {} min ago", "Audité il y a {} min", secs / 60),
+                3600..=86_399 => tf!("Audited {} h ago", "Audité il y a {} h", secs / 3600),
+                86_400..=172_799 => t!("Audited yesterday", "Audité hier").into(),
+                _ => tf!("Audited {} days ago", "Audité il y a {} jours", secs / 86_400),
             }
         }
     }
