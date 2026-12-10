@@ -1,0 +1,93 @@
+# Push a tag like v0.5.0 (matching `version` in Cargo.toml) to build and publish a release.
+# The apps' updater reads github.com/<this repo>/releases/latest and downloads
+# 3CS-Audit-macOS.zip or 3CS-Audit-Windows.exe from it.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, e.g. v0.5.0"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  # Baked into the binaries: where they look for updates.
+  THREECS_AUDIT_REPO: ${{ github.repository }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Create release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Tag must match Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::error::Tag $TAG doesn't match Cargo.toml version $version. Bump Cargo.toml (or fix the tag) so installed apps don't keep re-offering this update."
+            exit 1
+          fi
+      - name: Create the release (assets are added by the build jobs)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "3CS Audit ${TAG#v}" --generate-notes --verify-tag
+
+  macos:
+    name: macOS (universal)
+    needs: release
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build both architectures
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+      - name: Bundle universal app
+        run: |
+          mkdir -p target/release
+          lipo -create -output target/release/threecs-audit \
+            target/aarch64-apple-darwin/release/threecs-audit \
+            target/x86_64-apple-darwin/release/threecs-audit
+          SKIP_BUILD=1 ./bundle.sh
+          ditto -c -k --keepParent "dist/3CS Audit.app" 3CS-Audit-macOS.zip
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" 3CS-Audit-macOS.zip --clobber -R "$GITHUB_REPOSITORY"
+
+  windows:
+    name: Windows
+    needs: release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      - name: Upload
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp target/release/threecs-audit.exe 3CS-Audit-Windows.exe
+          gh release upload "$TAG" 3CS-Audit-Windows.exe --clobber -R "$GITHUB_REPOSITORY"

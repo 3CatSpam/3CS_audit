@@ -47,12 +47,12 @@ Useful switches:
 ## Releases and updates
 
 1. Bump `version` in `Cargo.toml` and commit.
-2. Tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
+2. Tag and push: `git tag v0.6.0 && git push origin v0.6.0` (the tag must match `Cargo.toml`, or the workflow stops).
 3. `.github/workflows/release.yml` builds a universal macOS app and the Windows exe, then
    publishes the release with `3CS-Audit-macOS.zip` and `3CS-Audit-Windows.exe`.
 
 The app checks `github.com/<THREECS_AUDIT_REPO>/releases/latest`. The workflow sets this to
-the repository it runs in. Local builds default to `3CatSpam/3cs-audit` (see
+the repository it runs in. Local builds default to `3CatSpam/3CS_audit` (see
 `src/updater.rs`).
 
 Builds aren't code-signed yet. On first launch macOS Gatekeeper asks you to confirm

@@ -21,7 +21,7 @@ use crate::net::{VERSION, agent};
 /// `owner/repo`. Override at build time with `THREECS_AUDIT_REPO=owner/repo cargo build`.
 pub const REPO: &str = match option_env!("THREECS_AUDIT_REPO") {
     Some(r) => r,
-    None => "3CatSpam/3cs-audit",
+    None => "3CatSpam/3CS_audit",
 };
 
 #[cfg(target_os = "macos")]
@@ -40,9 +40,24 @@ pub struct Release {
     pub sha256: Option<String>,
 }
 
+/// `v1.2.3`, `1.2.3`, and the short `v1.2` / `v1` forms (missing parts count as 0).
 fn parse_version(tag: &str) -> Option<semver::Version> {
-    semver::Version::parse(tag.trim().trim_start_matches(['v', 'V'])).ok()
+    let t = tag.trim().trim_start_matches(['v', 'V']);
+    semver::Version::parse(t).ok().or_else(|| {
+        let parts: Vec<u64> = t.split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+        match parts[..] {
+            [major] => Some(semver::Version::new(major, 0, 0)),
+            [major, minor] => Some(semver::Version::new(major, minor, 0)),
+            _ => None,
+        }
+    })
 }
+
+/// Hand-uploaded assets keep their file name, except that GitHub turns spaces into dots.
+#[cfg(target_os = "macos")]
+const ASSET_ALIASES: &[&str] = &[ASSET, "3CS.Audit.app.zip", "3CS-Audit.app.zip"];
+#[cfg(not(target_os = "macos"))]
+const ASSET_ALIASES: &[&str] = &[ASSET, "3CS.Audit.exe", "3CS-Audit.exe", "threecs-audit.exe"];
 
 /// The newest release if it's newer than this build; `Ok(None)` when up to date.
 pub fn check() -> Result<Option<Release>, String> {
@@ -73,7 +88,7 @@ fn parse_release(v: &Value) -> Result<Option<Release>, String> {
     }
     let asset = v["assets"]
         .as_array()
-        .and_then(|a| a.iter().find(|a| a["name"].as_str() == Some(ASSET)))
+        .and_then(|a| ASSET_ALIASES.iter().find_map(|name| a.iter().find(|a| a["name"].as_str() == Some(name))))
         .ok_or_else(|| format!("Version {latest} is out, but it has no {ASSET} download yet."))?;
     Ok(Some(Release {
         version: latest,
@@ -224,5 +239,7 @@ mod tests {
         missing["assets"] = json!([]);
         assert!(parse_release(&missing).is_err());
         assert!(parse_release(&json!({ "tag_name": "latest" })).is_err());
+        assert_eq!(parse_version("v0.5"), Some(semver::Version::new(0, 5, 0)));
+        assert_eq!(parse_version("2"), Some(semver::Version::new(2, 0, 0)));
     }
 }
