@@ -10,8 +10,10 @@ The 3CS Browser's site audit as a standalone native app, written in Rust with
   (paint timings, contrast, tap-target sizes) are shown as *not measured* and left out of
   the score.
 
-The only hosts contacted are the audited site (page, robots.txt, sitemap, internal links)
-and GitHub, and GitHub only when you check for updates.
+The only hosts contacted are the audited site (page, robots.txt, sitemap, internal links),
+GitHub (only when you check for updates) and, while you type a site's name in the address
+field, Clearbit's autocomplete (only the name typed is sent). Turn that off under
+**Suggest Sites Online** in the app menu to keep everything else local.
 
 ## Features
 
@@ -19,6 +21,9 @@ and GitHub, and GitHub only when you check for updates.
 - Issues with fixes, crawlability (robots.txt, sitemap, broken links), accessibility
   (with a screenshot of each failing element on macOS), keywords, link structure,
   trackers and third parties
+- Address autocompletion as you type, from your Recent audits, a built-in list of
+  well-known sites, and (unless turned off) online suggestions: `inst` completes to
+  `instagram.com`. Tab, → or End takes it, Esc drops it
 - Paste and run: the clipboard button next to the address field (or ⌘⇧V / Ctrl+Shift+V)
   audits the copied address straight away
 - Save audits (`.3csaudit`) and reopen them offline; recent audits are kept automatically

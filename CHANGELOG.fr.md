@@ -2,6 +2,12 @@
 
 Version française de `CHANGELOG.md` : mêmes sections, même ordre.
 
+## 0.6.2
+
+- Saisie semi-automatique des adresses : pendant la frappe, le champ d'adresse complète à partir de vos audits récents, d'une liste de sites connus et de suggestions en ligne (`inst` donne instagram.com), avec la liste des correspondances en dessous. Tab, → ou Fin garde la suggestion, ↑/↓ parcourent la liste, Échap la ferme. Les suggestions en ligne n'envoient que le nom saisi ; désactivez-les dans le menu de l'app avec Suggérer des sites en ligne.
+- Le curseur clignote dans le champ d'adresse.
+- Copier le rapport et Copier les conseils restent visibles dans les petites fenêtres : la liste de la barre latérale défile à la place.
+
 ## 0.6.1
 
 - Données structurées : une vérification complète du JSON-LD. Elle indique la ligne exacte d'une erreur de syntaxe et la répare, vérifie chaque type et chaque propriété avec schema.org, applique les règles des résultats enrichis de Google (produits, articles, fils d'Ariane, recettes, événements, offres d'emploi, FAQ, établissements locaux, etc.), contrôle les dates, prix, devises, URL et notes, et compare le balisage avec ce que la page affiche.

@@ -15,6 +15,7 @@ mod fetch;
 mod input;
 mod jsonld;
 mod schema_vocab;
+mod sites;
 mod menubar;
 mod net;
 mod theme;
@@ -64,6 +65,7 @@ actions!(
         ClearRecent,
         CheckForUpdates,
         ToggleAutoUpdate,
+        ToggleOnlineSuggestions,
         UseSystemLanguage,
         UseEnglish,
         UseFrench,
@@ -158,6 +160,9 @@ pub struct Prefs {
     pub recent: Vec<Recent>,
     /// Off by default: the app contacts nothing but audited sites unless asked to.
     pub auto_update: bool,
+    /// On by default: while typing an address, the name typed is sent to Clearbit's
+    /// autocomplete to suggest sites (see `sites::look_up`). Off keeps the app local.
+    pub online_suggestions: bool,
     /// Unix seconds of the last update check.
     pub last_update_check: u64,
     /// The chosen interface language; `None` follows the system.
@@ -237,6 +242,7 @@ impl Prefs {
             view: View::Overview,
             recent,
             auto_update: v.get("autoUpdate").and_then(Value::as_bool).unwrap_or(false),
+            online_suggestions: v.get("onlineSuggestions").and_then(Value::as_bool).unwrap_or(true),
             last_update_check: v.get("lastUpdateCheck").and_then(Value::as_u64).unwrap_or(0),
             lang: v.get("lang").and_then(Value::as_str).and_then(i18n::Lang::from_code),
             appearance: v.get("appearance").and_then(Value::as_str).and_then(theme::Appearance::from_code),
@@ -264,6 +270,7 @@ impl Prefs {
                 "at": r.at, "critical": r.critical, "warnings": r.warnings, "loadMS": r.load_ms,
             })).collect::<Vec<_>>(),
             "autoUpdate": self.auto_update,
+            "onlineSuggestions": self.online_suggestions,
             "lastUpdateCheck": self.last_update_check,
             "lang": self.lang.map(i18n::Lang::code),
             "appearance": self.appearance.map(theme::Appearance::code),
@@ -384,6 +391,7 @@ fn build_menus(cx: &App) -> Vec<Menu> {
         MenuItem::action(t!("About 3CS Audit", "À propos de 3CS Audit"), About),
         MenuItem::action(t!("Check for Updates…", "Rechercher des mises à jour…"), CheckForUpdates),
         MenuItem::action(t!("Check for Updates Automatically", "Rechercher les mises à jour automatiquement"), ToggleAutoUpdate).checked(prefs.auto_update),
+        MenuItem::action(t!("Suggest Sites Online", "Suggérer des sites en ligne"), ToggleOnlineSuggestions).checked(prefs.online_suggestions),
         MenuItem::separator(),
     ];
     if cfg!(target_os = "macos") {
@@ -583,6 +591,12 @@ fn main() {
         cx.on_action(|_: &ToggleAutoUpdate, cx| {
             let prefs = cx.global_mut::<Prefs>();
             prefs.auto_update = !prefs.auto_update;
+            prefs.save();
+            set_menus(cx);
+        });
+        cx.on_action(|_: &ToggleOnlineSuggestions, cx| {
+            let prefs = cx.global_mut::<Prefs>();
+            prefs.online_suggestions = !prefs.online_suggestions;
             prefs.save();
             set_menus(cx);
         });

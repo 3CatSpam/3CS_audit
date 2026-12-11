@@ -3,6 +3,12 @@
 The app shows the section for its own version once after an update (Help ▸ What's New shows it
 again), and the release workflow uses it as the GitHub release notes. Keep `CHANGELOG.fr.md` in step.
 
+## 0.6.2
+
+- Address autocompletion: as you type, the address field completes from your recent audits, a list of well-known sites and online suggestions (`inst` gives instagram.com), with a list of matches below it. Tab, → or End keeps the completion, ↑/↓ move through the list, Esc closes it. Online suggestions send only the name typed; turn them off in the app menu with Suggest Sites Online.
+- The caret blinks in the address field.
+- Copy report and Copy tips stay in view in small windows: the sidebar list scrolls instead.
+
 ## 0.6.1
 
 - Structured Data: a full JSON-LD check. It points to the exact line of a syntax error and repairs it, checks every type and property against schema.org, checks Google's rich result rules (products, articles, breadcrumbs, recipes, events, jobs, FAQs, local businesses and more), dates, prices, currencies, URLs and ratings, and compares the markup with what the page shows.

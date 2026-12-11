@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::{
     evaluator::{self, CATEGORY_ORDER, Evaluation, b, dbl, i, int, is_true, obj, s},
-    input::{Submitted, TextInput},
+    input::{NeedsCompletion, Submitted, TextInput},
     theme::Theme,
     engine::{self, Worker},
     menubar::{self, MenuBar},
@@ -181,6 +181,20 @@ pub struct AuditApp {
     recent_menu: Option<(usize, gpui::Point<gpui::Pixels>)>,
     /// `i18n::epoch()` the results' text was built in.
     lang_epoch: u32,
+    /// The pending online site lookup for the address field (replaced on each keystroke).
+    suggest_task: Option<Task<()>>,
+    /// Online lookups already made this session, by what was typed (lowercase).
+    suggest_cache: std::collections::HashMap<String, Vec<String>>,
+}
+
+/// What the address field completes to: Recent audits, then well-known sites.
+fn completions(prefs: &Prefs) -> Vec<SharedString> {
+    prefs
+        .recent
+        .iter()
+        .map(|r| SharedString::from(r.url.clone()))
+        .chain(crate::sites::POPULAR.iter().map(|s| SharedString::new_static(s)))
+        .collect()
 }
 
 /// The window's look: the browser audit dashboard's, light or dark as chosen in
@@ -234,13 +248,24 @@ fn grade(v: i64) -> &'static str {
 impl AuditApp {
     pub fn new(initial: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let accent = Theme::get().accent;
-        let input = cx.new(|cx| TextInput::new(placeholder(), accent, cx));
+        let list = completions(cx.global::<Prefs>());
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new(placeholder(), accent, cx);
+            input.completions = list;
+            input
+        });
         cx.subscribe_in(&input, window, |this, _, _: &Submitted, window, cx| this.start(window, cx)).detach();
+        cx.subscribe(&input, |this, _, e: &NeedsCompletion, cx| this.suggest_online(e.0.clone(), cx)).detach();
         window.focus(&input.focus_handle(cx), cx);
         // Redraw in the other palette when the system switches between light and dark.
         cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
         // Redraw when the settings change elsewhere (Recent audits removed or cleared, language...).
-        cx.observe_global::<Prefs>(|_, cx| cx.notify()).detach();
+        cx.observe_global::<Prefs>(|this, cx| {
+            let list = completions(cx.global::<Prefs>());
+            this.input.update(cx, |i, _| i.completions = list);
+            cx.notify()
+        })
+        .detach();
         let mut this = Self {
             focus: cx.focus_handle(),
             input,
@@ -256,6 +281,8 @@ impl AuditApp {
             lang_epoch: crate::i18n::epoch(),
             update_task: None,
             recent_menu: None,
+            suggest_task: None,
+            suggest_cache: Default::default(),
         };
         if cx.global::<Prefs>().auto_update_due() {
             this.check_for_updates(false, window, cx);
@@ -561,6 +588,30 @@ impl AuditApp {
     // ---- updates ----
 
     /// Asks GitHub for a newer release. `manual`: say so when already up to date or offline.
+    /// Looks up sites starting with `typed` online (unless turned off), after a short pause
+    /// in typing, and offers them to the address field.
+    fn suggest_online(&mut self, typed: String, cx: &mut Context<Self>) {
+        self.suggest_task = None;
+        if !cx.global::<Prefs>().online_suggestions || !crate::sites::should_look_up(&typed) {
+            return;
+        }
+        let key = typed.to_lowercase();
+        if let Some(found) = self.suggest_cache.get(&key).cloned() {
+            self.input.update(cx, |i, cx| i.offer_completions(&typed, found, cx));
+            return;
+        }
+        self.suggest_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(150)).await;
+            let query = key.clone();
+            let found = cx.background_executor().spawn(async move { crate::sites::look_up(&query) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.suggest_task = None;
+                this.suggest_cache.insert(key, found.clone());
+                this.input.update(cx, |i, cx| i.offer_completions(&typed, found, cx));
+            });
+        }));
+    }
+
     pub fn check_for_updates(&mut self, manual: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.update_task.is_some() {
             return;
@@ -668,6 +719,7 @@ impl AuditApp {
             let score = r.eval.score;
             side = side.child(
                 div()
+                    .flex_none()
                     .p(px(14.))
                     .rounded(px(18.))
                     .bg(t.card)
@@ -738,11 +790,14 @@ impl AuditApp {
                 .on_click(cx.listener(move |this, _, _, cx| this.set_view(v, cx)));
             nav = nav.child(item);
         }
-        side = side.child(nav).child(div().flex_1());
+        // The list takes the room left and scrolls in short windows, so the buttons below
+        // always stay in view.
+        side = side.child(div().id("nav-scroll").flex_1().min_h_0().overflow_y_scroll().child(nav));
         if self.current().is_some() {
             side = side.child(
                 // Stacked full-width, as in the browser dashboard's narrow layout.
                 div()
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -753,9 +808,12 @@ impl AuditApp {
         side
     }
 
-    fn address_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+    fn address_bar(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
         let busy = self.is_busy();
-        let field = t.control(div()).flex_1().min_w_0().px(px(15.)).py(px(9.)).child(self.input.clone());
+        let mut field = t.control(div()).relative().flex_1().min_w_0().px(px(15.)).py(px(9.)).child(self.input.clone());
+        if let Some(menu) = self.suggestion_menu(t, window, cx) {
+            field = field.child(div().absolute().top(relative(1.)).left_0().child(menu));
+        }
         let paste = div()
             .id("paste-run")
             .flex_none()
@@ -890,6 +948,58 @@ impl Focusable for AuditApp {
 }
 
 impl AuditApp {
+    /// The address field's suggestions, under it while it has focus: recent audits
+    /// marked as such. A click runs the audit.
+    fn suggestion_menu(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let input = self.input.read(cx);
+        if !input.focus_handle(cx).is_focused(window) {
+            return None;
+        }
+        let items = input.suggestions();
+        if items.is_empty() {
+            return None;
+        }
+        let highlighted = input.menu_index();
+        // As wide as the field (its text area plus the padding on both sides).
+        let width = input.bounds().map_or(px(420.), |b| b.size.width + px(30.));
+        let recent: Vec<String> = cx.global::<Prefs>().recent.iter().map(|r| short_url(&r.url).to_lowercase()).collect();
+        let accent = t.accent;
+        let mut panel = t
+            .surface(div())
+            .id("suggestions")
+            .w(width)
+            .mt_1()
+            .py_1()
+            .bg(t.ground)
+            .text_sm()
+            .shadow_lg()
+            .occlude();
+        for (i, item) in items.into_iter().enumerate() {
+            let is_recent = recent.contains(&short_url(&item).to_lowercase());
+            let row = div()
+                .id(("suggestion", i))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py(px(6.))
+                .mx_1()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(highlighted == Some(i), |el| el.bg(accent.opacity(0.16)))
+                .hover(move |s| s.bg(accent.opacity(0.10)))
+                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(item))
+                .when(is_recent, |el| el.child(div().flex_none().text_xs().text_color(t.muted).child(t!("Recent", "Récent"))))
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.input.update(cx, |input, cx| input.pick(i, cx));
+                    this.start(window, cx);
+                }));
+            panel = panel.child(row);
+        }
+        Some(gpui::deferred(gpui::anchored().snap_to_window().child(panel)).with_priority(2).into_any_element())
+    }
+
     /// The right-click menu of a Recent audits row, over a backdrop that closes it.
     fn recent_menu(&self, t: &Theme, index: usize, position: gpui::Point<gpui::Pixels>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(r) = cx.global::<Prefs>().recent.get(index) else { return div().into_any_element() };
@@ -969,7 +1079,7 @@ impl Render for AuditApp {
         self.input.update(cx, |i, _| i.accent = t.accent);
 
         let mut main = div().flex_1().min_w_0().h_full().flex().flex_col().gap_4().pt(px(22.)).px(px(30.));
-        main = main.child(self.address_bar(&t, cx));
+        main = main.child(self.address_bar(&t, window, cx));
         if let Some(status) = self.status_line(&t) {
             main = main.child(status);
         }
