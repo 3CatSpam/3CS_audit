@@ -255,8 +255,32 @@ pub fn evaluate(audit: &Value) -> Evaluation {
     let heading_skips = headings.windows(2).filter(|w| w[1] > w[0] + 1).count();
     c.check(heading_skips == 0, t!("Heading hierarchy skips a level", "La hiérarchie des titres saute un niveau"), t!("Heading hierarchy is ordered", "La hiérarchie des titres est ordonnée"), false,
         t!("Step headings one level at a time (h1 → h2 → h3) without skipping levels.", "Descendez d'un niveau de titre à la fois (h1 → h2 → h3) sans en sauter."));
+    // The JSON-LD analyser (Structured Data view); audits from before 0.6.1 only carry counts.
+    let ld = crate::jsonld::analyze(a);
+    let ld_errors = ld.errors() - ld.syntax.len();
     c.check(i(a, "invalidStructuredData") == 0, t!("Invalid JSON-LD structured data", "Données structurées JSON-LD invalides"), t!("JSON-LD parses correctly", "Le JSON-LD est valide"), false,
-        t!("Fix the JSON-LD blocks so they parse: Google's Rich Results Test pinpoints the exact lines.", "Corrigez les blocs JSON-LD pour qu'ils soient valides : le test des résultats enrichis de Google indique les lignes exactes."));
+        if ld.collected {
+            t!("Open Structured Data: it points to the exact line, explains the mistake and gives a repaired copy of the block.", "Ouvrez Données structurées : la vue indique la ligne exacte, explique l'erreur et donne une copie réparée du bloc.")
+        } else {
+            t!("Fix the JSON-LD blocks so they parse: Google's Rich Results Test pinpoints the exact lines.", "Corrigez les blocs JSON-LD pour qu'ils soient valides : le test des résultats enrichis de Google indique les lignes exactes.")
+        });
+    if ld.collected && !ld.items.is_empty() {
+        c.check(ld_errors == 0, tf!("{ld_errors} structured data error(s) block rich results", "{ld_errors} erreur(s) de données structurées bloquent les résultats enrichis"), t!("Structured data has what rich results require", "Les données structurées ont ce qu'exigent les résultats enrichis"), false,
+            t!("Open Structured Data for each error, its fix and a corrected copy of the block to paste back.", "Ouvrez Données structurées pour chaque erreur, son correctif et une copie corrigée du bloc à recoller."));
+        let ld_warnings = ld.warnings();
+        if ld_warnings > 0 {
+            c.tips.push((
+                tf!("{ld_warnings} structured data recommendation(s)", "{ld_warnings} recommandation(s) sur les données structurées"),
+                t!("Recommended properties make rich results richer (images, ratings, dates): see Structured Data.", "Les propriétés recommandées enrichissent les résultats (images, notes, dates) : voir Données structurées.").into(),
+            ));
+        }
+    }
+    for g in &ld.suggestions {
+        c.tips.push((
+            tf!("No {} structured data", "Pas de données structurées {}", g.title),
+            tf!("{} Structured Data has a ready-made block to copy.", "{} Données structurées propose un bloc prêt à copier.", g.why),
+        ));
+    }
     c.check(i(a, "formsWithoutLabels") == 0, t!("Form controls without accessible labels", "Champs de formulaire sans libellé accessible"), t!("Form controls are labelled", "Les champs de formulaire ont un libellé"), false,
         t!("Pair every input, select and textarea with a <label for=\"…\"> or aria-label.", "Associez chaque input, select et textarea à un <label for=\"…\"> ou un aria-label."));
     c.check(i(a, "duplicateIds") == 0, t!("Duplicate element IDs found", "Identifiants d'éléments en double"), t!("Element IDs are unique", "Les identifiants d'éléments sont uniques"), false,
@@ -609,6 +633,7 @@ pub fn evaluate(audit: &Value) -> Evaluation {
         (full(b(a, "noindex") != Some(true)), 3.0),
         (count_credit(i(a, "genericLinks")), 1.0),
         (count_credit(i(a, "invalidStructuredData")), 1.0),
+        (count_credit(ld_errors as i64), if ld.collected && !ld.items.is_empty() { 1.0 } else { 0.0 }),
         (if internal_unique >= 3 { 1.0 } else if internal_unique >= 1 { 0.5 } else { 0.0 }, 2.0),
         (full(internal_total == 0 || content_links > 0), 1.0),
         (count_credit(internal_empty + internal_generic), 1.0),
@@ -741,6 +766,11 @@ pub fn evaluate(audit: &Value) -> Evaluation {
         bullets(&c.critical), bullets(&c.warnings),
         trackers.len(), i(a, "thirdPartyDomains"),
     );
+
+    if ld.collected && (ld.blocks > 0 || !ld.suggestions.is_empty()) {
+        report.push_str("\n\n");
+        report.push_str(&ld.text(&s(a, "url")));
+    }
 
     if !unmeasured.is_empty() {
         report.push_str(&tf!(

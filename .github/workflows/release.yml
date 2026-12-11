@@ -73,11 +73,18 @@ jobs:
             target/aarch64-apple-darwin/release/threecs-audit \
             target/x86_64-apple-darwin/release/threecs-audit
           SKIP_BUILD=1 ./bundle.sh
+      - name: Make the installer DMG
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dmgbuild"
+          "$RUNNER_TEMP/dmgbuild/bin/pip" install --quiet dmgbuild==1.6.5
+          DMGBUILD="$RUNNER_TEMP/dmgbuild/bin/dmgbuild" ./dmg.sh
+          # Installs up to 0.6.0 only know how to update from the zip: keep shipping it
+          # until nobody is left on those versions.
           ditto -c -k --keepParent "dist/3CS Audit.app" 3CS-Audit-macOS.zip
       - name: Upload
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" 3CS-Audit-macOS.zip --clobber -R "$GITHUB_REPOSITORY"
+        run: gh release upload "$TAG" dist/3CS-Audit-macOS.dmg 3CS-Audit-macOS.zip --clobber -R "$GITHUB_REPOSITORY"
 
   windows:
     name: Windows

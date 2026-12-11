@@ -50,7 +50,12 @@ Useful switches:
    That section becomes the release notes and the app's "What's new" card.
 2. Tag and push: `git tag v0.6.0 && git push origin v0.6.0` (the tag must match `Cargo.toml`, or the workflow stops).
 3. `.github/workflows/release.yml` builds a universal macOS app and the Windows exe, then
-   publishes the release with `3CS-Audit-macOS.zip` and `3CS-Audit-Windows.exe`.
+   publishes the release with `3CS-Audit-macOS.dmg` (the installer), `3CS-Audit-Windows.exe`,
+   and `3CS-Audit-macOS.zip` (only for installs up to 0.6.0, whose updater needs it).
+
+The installer DMG comes from `./dmg.sh` (after `./bundle.sh`), which needs `pip install dmgbuild`.
+Its window is set in `assets/dmg/settings.py` and its background is drawn by
+`assets/dmg/make_background.swift`.
 
 The app checks `github.com/<THREECS_AUDIT_REPO>/releases/latest`. The workflow sets this to
 the repository it runs in. Local builds default to `3CatSpam/3CS_audit` (see

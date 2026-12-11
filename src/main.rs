@@ -13,6 +13,8 @@ mod engine;
 mod evaluator;
 mod fetch;
 mod input;
+mod jsonld;
+mod schema_vocab;
 mod menubar;
 mod net;
 mod theme;
@@ -65,6 +67,9 @@ actions!(
         UseSystemLanguage,
         UseEnglish,
         UseFrench,
+        UseSystemAppearance,
+        UseLightAppearance,
+        UseDarkAppearance,
         WhatsNew,
     ]
 );
@@ -79,6 +84,21 @@ pub struct ShowView {
 #[action(namespace = audit, no_json)]
 pub struct OpenRecent {
     pub index: usize,
+}
+
+/// Takes one audit off the Recent list (and deletes its saved copy).
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = audit, no_json)]
+pub struct RemoveRecent {
+    pub index: usize,
+}
+
+/// Opens the right-click menu of a Recent audits row at `position` in the window.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = audit, no_json)]
+pub struct ShowRecentMenu {
+    pub index: usize,
+    pub position: gpui::Point<gpui::Pixels>,
 }
 
 /// Puts `text` on the clipboard and confirms with `toast`.
@@ -142,6 +162,8 @@ pub struct Prefs {
     pub last_update_check: u64,
     /// The chosen interface language; `None` follows the system.
     pub lang: Option<i18n::Lang>,
+    /// Light or dark; `None` follows the system.
+    pub appearance: Option<theme::Appearance>,
     /// The version that last ran, to notice updates.
     pub last_version: Option<String>,
     /// Show this version's changes on the start screen (once after an update, or on request).
@@ -217,6 +239,7 @@ impl Prefs {
             auto_update: v.get("autoUpdate").and_then(Value::as_bool).unwrap_or(false),
             last_update_check: v.get("lastUpdateCheck").and_then(Value::as_u64).unwrap_or(0),
             lang: v.get("lang").and_then(Value::as_str).and_then(i18n::Lang::from_code),
+            appearance: v.get("appearance").and_then(Value::as_str).and_then(theme::Appearance::from_code),
             last_version: v.get("lastVersion").and_then(Value::as_str).map(String::from),
             // A settings file from an older version means this launch follows an update;
             // a fresh install has none and starts without the card.
@@ -243,6 +266,7 @@ impl Prefs {
             "autoUpdate": self.auto_update,
             "lastUpdateCheck": self.last_update_check,
             "lang": self.lang.map(i18n::Lang::code),
+            "appearance": self.appearance.map(theme::Appearance::code),
             "lastVersion": self.last_version,
         });
         let path = prefs_path();
@@ -280,6 +304,39 @@ fn set_language(lang: Option<i18n::Lang>, cx: &mut App) {
     i18n::set(lang.unwrap_or_else(i18n::Lang::system));
     set_menus(cx);
     cx.refresh_windows();
+}
+
+/// Switches between light, dark and the system's look.
+fn set_appearance(appearance: Option<theme::Appearance>, cx: &mut App) {
+    let prefs = cx.global_mut::<Prefs>();
+    prefs.appearance = appearance;
+    prefs.save();
+    apply_appearance(appearance);
+    set_menus(cx);
+    cx.refresh_windows();
+}
+
+/// macOS: the titlebar, menus, scroll bars and dialogs follow the chosen look too
+/// (no appearance = the system's).
+fn apply_appearance(appearance: Option<theme::Appearance>) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication};
+        use objc2_foundation::MainThreadMarker;
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let named = appearance.and_then(|a| {
+            let name = unsafe {
+                match a {
+                    theme::Appearance::Light => NSAppearanceNameAqua,
+                    theme::Appearance::Dark => NSAppearanceNameDarkAqua,
+                }
+            };
+            NSAppearance::appearanceNamed(name)
+        });
+        NSApplication::sharedApplication(mtm).setAppearance(named.as_deref());
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = appearance;
 }
 
 /// GPUI only hands AppKit the window list menu when it is titled exactly "Window", so the
@@ -378,6 +435,12 @@ fn build_menus(cx: &App) -> Vec<Menu> {
                     MenuItem::separator(),
                     MenuItem::action("English", UseEnglish).checked(prefs.lang == Some(i18n::Lang::English)),
                     MenuItem::action("Français", UseFrench).checked(prefs.lang == Some(i18n::Lang::French)),
+                ])),
+                MenuItem::submenu(Menu::new(t!("Appearance", "Apparence")).items([
+                    MenuItem::action(t!("Same as System", "Comme le système"), UseSystemAppearance).checked(prefs.appearance.is_none()),
+                    MenuItem::separator(),
+                    MenuItem::action(t!("Light", "Clair"), UseLightAppearance).checked(prefs.appearance == Some(theme::Appearance::Light)),
+                    MenuItem::action(t!("Dark", "Sombre"), UseDarkAppearance).checked(prefs.appearance == Some(theme::Appearance::Dark)),
                 ])),
                 MenuItem::separator(),
                 MenuItem::action(t!("Enter Full Screen", "Passer en plein écran"), ToggleFullScreen),
@@ -503,6 +566,7 @@ fn main() {
     application.run(move |cx: &mut App| {
         cx.set_global(Prefs::load());
         i18n::set(cx.global::<Prefs>().lang.unwrap_or_else(i18n::Lang::system));
+        apply_appearance(cx.global::<Prefs>().appearance);
         {
             let prefs = cx.global_mut::<Prefs>();
             prefs.whats_new &= !release_notes().is_empty();
@@ -525,12 +589,29 @@ fn main() {
         cx.on_action(|_: &UseSystemLanguage, cx| set_language(None, cx));
         cx.on_action(|_: &UseEnglish, cx| set_language(Some(i18n::Lang::English), cx));
         cx.on_action(|_: &UseFrench, cx| set_language(Some(i18n::Lang::French), cx));
+        cx.on_action(|_: &UseSystemAppearance, cx| set_appearance(None, cx));
+        cx.on_action(|_: &UseLightAppearance, cx| set_appearance(Some(theme::Appearance::Light), cx));
+        cx.on_action(|_: &UseDarkAppearance, cx| set_appearance(Some(theme::Appearance::Dark), cx));
         cx.on_action(|_: &ClearRecent, cx| {
             let prefs = cx.global_mut::<Prefs>();
             prefs.recent.clear();
             prefs.save();
             let _ = fs::remove_dir_all(audits_dir());
             set_menus(cx);
+            cx.refresh_windows();
+        });
+        cx.on_action(|a: &RemoveRecent, cx| {
+            let prefs = cx.global_mut::<Prefs>();
+            if a.index < prefs.recent.len() {
+                let r = prefs.recent.remove(a.index);
+                // Only delete copies the app saved itself, never a file the user opened.
+                if let Some(file) = r.file.filter(|f| f.starts_with(audits_dir())) {
+                    let _ = fs::remove_file(file);
+                }
+                prefs.save();
+                set_menus(cx);
+                cx.refresh_windows();
+            }
         });
         set_menus(cx);
         open_window(cx, initial.clone());

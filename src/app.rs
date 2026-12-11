@@ -27,6 +27,7 @@ pub enum View {
     Crawl,
     Accessibility,
     Content,
+    StructuredData,
     Links,
     Privacy,
     Passed,
@@ -34,13 +35,14 @@ pub enum View {
 }
 
 impl View {
-    pub const ALL: [View; 10] = [
+    pub const ALL: [View; 11] = [
         View::Overview,
         View::Issues,
         View::Performance,
         View::Crawl,
         View::Accessibility,
         View::Content,
+        View::StructuredData,
         View::Links,
         View::Privacy,
         View::Passed,
@@ -55,6 +57,7 @@ impl View {
             View::Crawl => t!("Crawlability", "Exploration"),
             View::Accessibility => t!("Accessibility", "Accessibilité"),
             View::Content => t!("Content & Keywords", "Contenu et mots-clés"),
+            View::StructuredData => t!("Structured Data", "Données structurées"),
             View::Links => t!("Links", "Liens"),
             View::Privacy => t!("Privacy & Trackers", "Confidentialité et traceurs"),
             View::Passed => t!("Passed Checks", "Contrôles réussis"),
@@ -66,6 +69,8 @@ impl View {
 pub struct AuditResult {
     pub audit: Value,
     pub eval: Evaluation,
+    /// The JSON-LD analysis (Structured Data view).
+    pub ld: crate::jsonld::Report,
     pub at: chrono_lite::Stamp,
     /// Set when the audit was opened from a saved file rather than measured just now.
     pub opened_from: Option<std::path::PathBuf>,
@@ -172,13 +177,22 @@ pub struct AuditApp {
     /// Accessibility view filter: all, contrast, name, label or alt.
     a11y_filter: &'static str,
     update_task: Option<Task<()>>,
+    /// The open right-click menu of a Recent audits row: its index and where it was clicked.
+    recent_menu: Option<(usize, gpui::Point<gpui::Pixels>)>,
     /// `i18n::epoch()` the results' text was built in.
     lang_epoch: u32,
 }
 
-/// The window's look: always the browser audit dashboard's.
-pub fn theme_for(_window: &Window, _cx: &App) -> Theme {
-    Theme::get()
+/// The window's look: the browser audit dashboard's, light or dark as chosen in
+/// View ▸ Appearance (or as the system is).
+pub fn theme_for(window: &Window, cx: &App) -> Theme {
+    use gpui::WindowAppearance::{Dark, VibrantDark};
+    let dark = match cx.try_global::<crate::Prefs>().and_then(|p| p.appearance) {
+        Some(a) => a == crate::theme::Appearance::Dark,
+        None => matches!(window.appearance(), Dark | VibrantDark),
+    };
+    crate::theme::set_dark(dark);
+    if dark { Theme::dark() } else { Theme::light() }
 }
 
 /// The app mark (from logo.png), when the build has it.
@@ -223,6 +237,10 @@ impl AuditApp {
         let input = cx.new(|cx| TextInput::new(placeholder(), accent, cx));
         cx.subscribe_in(&input, window, |this, _, _: &Submitted, window, cx| this.start(window, cx)).detach();
         window.focus(&input.focus_handle(cx), cx);
+        // Redraw in the other palette when the system switches between light and dark.
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
+        // Redraw when the settings change elsewhere (Recent audits removed or cleared, language...).
+        cx.observe_global::<Prefs>(|_, cx| cx.notify()).detach();
         let mut this = Self {
             focus: cx.focus_handle(),
             input,
@@ -237,6 +255,7 @@ impl AuditApp {
             a11y_filter: "all",
             lang_epoch: crate::i18n::epoch(),
             update_task: None,
+            recent_menu: None,
         };
         if cx.global::<Prefs>().auto_update_due() {
             this.check_for_updates(false, window, cx);
@@ -397,7 +416,8 @@ impl AuditApp {
         let eval = evaluator::evaluate(&audit);
         cx.global_mut::<Prefs>().remember(crate::Recent::new(&url, saved.then_some(copy), &audit, &eval, at.unix()));
         let shots = decode_shots(&audit);
-        self.show(AuditResult { audit, eval, at, opened_from: None, shots }, window, cx);
+        let ld = crate::jsonld::analyze(&audit);
+        self.show(AuditResult { audit, eval, ld, at, opened_from: None, shots }, window, cx);
     }
 
     /// Makes `result` the current audit (dropping forward history, like a browser).
@@ -441,7 +461,8 @@ impl AuditApp {
                 let eval = evaluator::evaluate(&audit);
                 let at = saved_at.map(chrono_lite::Stamp::from_unix).unwrap_or_else(chrono_lite::Stamp::now);
                 let shots = decode_shots(&audit);
-                self.show(AuditResult { audit, eval, at, opened_from: Some(path.to_path_buf()), shots }, window, cx);
+                let ld = crate::jsonld::analyze(&audit);
+                self.show(AuditResult { audit, eval, ld, at, opened_from: Some(path.to_path_buf()), shots }, window, cx);
             }
             Err(e) => {
                 self.status = Status::Failed(e);
@@ -679,11 +700,13 @@ impl AuditApp {
                 View::Issues => r.eval.critical.len() + r.eval.warnings.len(),
                 View::Accessibility => r.audit.get("a11yIssues").and_then(Value::as_array).map_or(0, Vec::len),
                 View::Passed => r.eval.passed.len(),
+                View::StructuredData => r.ld.errors() + r.ld.warnings(),
                 _ => 0,
             });
             let critical = self.current().is_some_and(|r| match v {
                 View::Issues => !r.eval.critical.is_empty(),
                 View::Accessibility => a11y_items(&r.audit).iter().any(|i| a11y_fails(i)),
+                View::StructuredData => r.ld.errors() > 0,
                 _ => false,
             });
             let item = div()
@@ -707,7 +730,7 @@ impl AuditApp {
                             .rounded_full()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .bg(if critical { gpui::rgb(0xF6DEDD).into() } else { t.soft })
+                            .bg(if critical { t.bad_soft } else { t.soft })
                             .text_color(if critical { t.bad } else { t.muted })
                             .child(c.to_string()),
                     )
@@ -866,6 +889,66 @@ impl Focusable for AuditApp {
     }
 }
 
+impl AuditApp {
+    /// The right-click menu of a Recent audits row, over a backdrop that closes it.
+    fn recent_menu(&self, t: &Theme, index: usize, position: gpui::Point<gpui::Pixels>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(r) = cx.global::<Prefs>().recent.get(index) else { return div().into_any_element() };
+        let reopen = if r.file.as_ref().is_some_and(|f| f.is_file()) { t!("Open", "Ouvrir") } else { t!("Re-run Audit", "Relancer l'audit") };
+        let accent = t.accent;
+        let item = |id: &'static str, label: &'static str, danger: bool, action: Box<dyn gpui::Action>| {
+            div()
+                .id(id)
+                .px_3()
+                .py(px(5.))
+                .mx_1()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(danger, |el| el.text_color(t.bad))
+                .hover(move |s| s.bg(accent.opacity(0.16)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.recent_menu = None;
+                    cx.notify();
+                    window.dispatch_action(action.boxed_clone(), cx);
+                }))
+                .child(label)
+        };
+        let panel = t
+            .surface(div())
+            .id("recent-menu")
+            .min_w(px(210.))
+            .py_1()
+            .bg(t.ground)
+            .text_sm()
+            .shadow_lg()
+            .occlude()
+            .child(item("recent-open", reopen, false, Box::new(OpenRecent { index })))
+            .child(item("recent-remove", t!("Remove from Recent Audits", "Retirer des audits récents"), false, Box::new(RemoveRecent { index })))
+            .child(div().my_1().h(px(1.)).bg(t.line))
+            .child(item("recent-clear", t!("Clear All Recent Audits", "Effacer tous les audits récents"), true, Box::new(ClearRecent)));
+        let size = window.viewport_size();
+        gpui::deferred(
+            gpui::anchored().position_mode(gpui::AnchoredPositionMode::Window).position(point(px(0.), px(0.))).child(
+                div()
+                    .id("recent-menu-backdrop")
+                    .w(size.width)
+                    .h(size.height)
+                    .occlude()
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.recent_menu = None;
+                        cx.notify();
+                    }))
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, _, _, cx| {
+                        this.recent_menu = None;
+                        cx.notify();
+                    }))
+                    .child(gpui::anchored().position(position).snap_to_window().child(panel)),
+            ),
+        )
+        .with_priority(2)
+        .into_any_element()
+    }
+}
+
 impl Render for AuditApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme(window, cx);
@@ -876,6 +959,7 @@ impl Render for AuditApp {
             self.input.update(cx, |i, _| i.placeholder = placeholder().into());
             for r in &mut self.history {
                 r.eval = evaluator::evaluate(&r.audit);
+                r.ld = crate::jsonld::analyze(&r.audit);
             }
             if let Some(r) = self.current() {
                 let title = format!("{} · {} · 3CS Audit", short_url(&s(&r.audit, "url")), r.eval.score);
@@ -926,6 +1010,7 @@ impl Render for AuditApp {
                         View::Crawl => crawl(&t, r),
                         View::Accessibility => self.accessibility(&t, r, cx),
                         View::Content => content(&t, r),
+                        View::StructuredData => structured_data(&t, r),
                         View::Links => links(&t, r),
                         View::Privacy => privacy(&t, r),
                         View::Passed => passed(&t, r),
@@ -975,6 +1060,10 @@ impl Render for AuditApp {
                 cx.write_to_clipboard(ClipboardItem::new_string(a.text.clone()));
                 this.show_toast(a.toast.clone(), cx);
             }))
+            .on_action(cx.listener(|this, a: &ShowRecentMenu, _, cx| {
+                this.recent_menu = Some((a.index, a.position));
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, a: &OpenRecent, window, cx| {
                 // The saved copy opens instantly and offline; Re-run fetches a fresh one.
                 if let Some(r) = cx.global::<Prefs>().recent.get(a.index).cloned() {
@@ -1019,6 +1108,9 @@ impl Render for AuditApp {
             root = root
                 .child(title_drag_area("titlebar-side").left_0().w(px(248.)).h(px(46.)))
                 .child(title_drag_area("titlebar-main").left(px(248.)).right_0().h(px(20.)));
+        }
+        if let Some((index, position)) = self.recent_menu {
+            root = root.child(self.recent_menu(&t, index, position, window, cx));
         }
         if let Some(toast) = &self.toast {
             root = root.child(
@@ -1361,6 +1453,7 @@ fn recent_row(t: &Theme, index: usize, r: &crate::Recent) -> gpui::Stateful<Div>
     let reopen = if r.file.as_ref().is_some_and(|f| f.is_file()) { t!("Open", "Ouvrir") } else { t!("Re-run", "Relancer") };
     let hover = t.line.opacity(0.45);
     let accent = t.accent;
+    let (muted, critical) = (t.muted, t.bad);
     div()
         .id(("recent", index))
         .flex()
@@ -1375,6 +1468,9 @@ fn recent_row(t: &Theme, index: usize, r: &crate::Recent) -> gpui::Stateful<Div>
         .hover(move |s| s.bg(hover))
         .active(|s| s.opacity(0.8))
         .on_click(move |_, window, cx| window.dispatch_action(Box::new(crate::OpenRecent { index }), cx))
+        .on_mouse_down(gpui::MouseButton::Right, move |e, window, cx| {
+            window.dispatch_action(Box::new(crate::ShowRecentMenu { index, position: e.position }), cx)
+        })
         .child(ring(t, r.score, 40., 4., 13.))
         .child(
             div()
@@ -1393,6 +1489,27 @@ fn recent_row(t: &Theme, index: usize, r: &crate::Recent) -> gpui::Stateful<Div>
                 .items_end()
                 .child(div().text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(t.tone(r.score)).child(grade(r.score)))
                 .child(div().text_size(px(12.)).text_color(accent).child(format!("{reopen} ›"))),
+        )
+        .child(
+            div()
+                .id(("recent-remove", index))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(26.))
+                .rounded_full()
+                .text_size(px(15.))
+                .text_color(muted)
+                .hover(move |s| s.bg(critical.opacity(0.14)).text_color(critical))
+                .tooltip(|_, cx| cx.new(|_| Tip(t!("Remove from Recent Audits", "Retirer des audits récents"))).into())
+                // Handled here alone: the row underneath would open the audit.
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    window.dispatch_action(Box::new(crate::RemoveRecent { index }), cx)
+                })
+                .child("×"),
         )
 }
 
@@ -1792,6 +1909,199 @@ fn content(t: &Theme, r: &AuditResult) -> AnyElement {
         .into_any_element()
 }
 
+/// Code in a soft box, in a monospace font (long blocks are cut after `max_lines`).
+fn code_box(t: &Theme, text: &str, max_lines: usize) -> Div {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut shown = lines.iter().take(max_lines).copied().collect::<Vec<_>>().join("\n");
+    if lines.len() > max_lines {
+        shown += &tf!("\n… {} more lines (copy to see all)", "\n… {} lignes de plus (copiez pour tout voir)", lines.len() - max_lines);
+    }
+    div()
+        .px_3()
+        .py_2()
+        .rounded(px(10.))
+        .bg(t.soft)
+        .border_1()
+        .border_color(t.line)
+        .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
+        .text_size(px(11.5))
+        .line_height(px(17.))
+        .overflow_hidden()
+        .child(shown)
+}
+
+/// A card title with buttons on the right.
+fn card_head(t: &Theme, title: &str) -> Div {
+    div().flex().items_center().justify_between().gap_3().child(div().min_w_0().font_family(t.display).text_size(px(19.)).child(title.to_string()))
+}
+
+fn severity_color(t: &Theme, s: crate::jsonld::Severity) -> Hsla {
+    match s {
+        crate::jsonld::Severity::Error => t.bad,
+        crate::jsonld::Severity::Warning => t.warn,
+        crate::jsonld::Severity::Info => t.faint,
+    }
+}
+
+fn finding_row(t: &Theme, f: &crate::jsonld::Finding) -> Div {
+    row(t, severity_color(t, f.severity), f.message.clone(), Some(format!("{} · → {}", f.path, f.fix)), None)
+}
+
+fn structured_data(t: &Theme, r: &AuditResult) -> AnyElement {
+    use crate::jsonld::Status;
+    let ld = &r.ld;
+    let url = s(&r.audit, "url");
+    if !ld.collected {
+        return card(t, t!("Structured data (JSON-LD)", "Données structurées (JSON-LD)"))
+            .child(row(t, t.accent, t!("JSON-LD blocks", "Blocs JSON-LD"), None, Some(ld.blocks.to_string())))
+            .child(empty(t, t!("This audit was saved by an older version, which only counted the blocks. Run the audit again for the full analysis.", "Cet audit a été enregistré par une version plus ancienne, qui ne faisait que compter les blocs. Relancez l'audit pour l'analyse complète.")))
+            .into_any_element();
+    }
+    let errors = ld.errors();
+    let warnings = ld.warnings();
+    let eligible = ld.eligible();
+    let kpis = div()
+        .flex()
+        .flex_wrap()
+        .gap_3()
+        .child(kpi(t, t!("Blocks", "Blocs"), ld.blocks.to_string(), None, None))
+        .child(kpi(t, t!("Items", "Éléments"), ld.items.len().to_string(), None, None))
+        .child(kpi(t, t!("Errors", "Erreurs"), errors.to_string(), Some(if errors == 0 { t.good } else { t.bad }), None))
+        .child(kpi(t, t!("Warnings", "Avertissements"), warnings.to_string(), Some(if warnings == 0 { t.good } else { t.warn }), None))
+        .child(kpi(t, t!("Rich results", "Résultats enrichis"), eligible.len().to_string(), Some(if eligible.is_empty() { t.line } else { t.good }), (!eligible.is_empty()).then(|| eligible.join(", "))));
+
+    let summary = card_head(t, t!("Summary", "Résumé")).child(copy_button(
+        t,
+        "ld-copy-all",
+        Some(t!("Copy full report", "Copier le rapport complet")),
+        t!("Copy every finding, fix, corrected block and suggestion", "Copier chaque problème, correctif, bloc corrigé et suggestion"),
+        ld.text(&url),
+        t!("Structured data report copied", "Rapport des données structurées copié"),
+    ));
+    let mut overview = t.surface(div()).px_5().py(px(18.)).flex().flex_col().gap_3().min_w_0().child(summary);
+    if ld.items.is_empty() && ld.syntax.is_empty() {
+        overview = overview.child(empty(t, t!("No JSON-LD on this page.", "Pas de JSON-LD sur cette page.")));
+    }
+    for item in &ld.items {
+        let color = match item.status {
+            Status::Eligible => t.good,
+            Status::Blocked => t.bad,
+            Status::Limited => t.warn,
+            Status::NoFeature => t.faint,
+        };
+        let name = match &item.feature {
+            Some(f) => format!("{f} · {}", item.types.join(", ")),
+            None => item.types.join(", "),
+        };
+        overview = overview.child(row(t, color, name, Some(item.status_note.clone()), (!item.label.is_empty()).then(|| item.label.clone())));
+    }
+
+    let mut col_el = div().flex().flex_col().gap_4().child(kpis).child(overview);
+
+    for p in &ld.syntax {
+        let mut c = t.surface(div()).px_5().py(px(18.)).flex().flex_col().gap_3().min_w_0();
+        let mut head = card_head(t, &tf!("Block {}: invalid JSON", "Bloc {} : JSON invalide", p.block));
+        if let Some(fixed) = &p.repaired {
+            head = head.child(copy_button(t, ("ld-repaired", p.block), Some(t!("Copy repaired", "Copier la version réparée")), t!("Copy the block with the syntax fixed", "Copier le bloc avec la syntaxe corrigée"), fixed.clone(), t!("Repaired block copied", "Bloc réparé copié")));
+        }
+        c = c
+            .child(head)
+            .child(row(t, t.bad, p.message.clone(), Some(tf!("Line {}, column {} · → {}", "Ligne {}, colonne {} · → {}", p.line, p.column, p.fix)), None))
+            .child(code_box(t, &p.excerpt, 4));
+        if p.repaired.is_none() {
+            c = c.child(empty(t, t!("The block couldn't be repaired automatically, so its contents weren't checked.", "Le bloc n'a pas pu être réparé automatiquement : son contenu n'a pas été vérifié.")));
+        }
+        col_el = col_el.child(c);
+    }
+
+    if !ld.page.is_empty() {
+        let mut c = card(t, t!("Page and blocks", "Page et blocs"));
+        for f in &ld.page {
+            c = c.child(finding_row(t, f));
+        }
+        col_el = col_el.child(c);
+    }
+
+    for (n, item) in ld.items.iter().enumerate() {
+        let title = if item.label.is_empty() { format!("{} · {}", item.types.join(", "), tf!("block {}", "bloc {}", item.block)) } else { format!("{} · {}", item.types.join(", "), item.label) };
+        let mut head = card_head(t, &title);
+        if !item.findings.is_empty() {
+            let text = format!("{title}\n{}", item.findings.iter().map(crate::jsonld::finding_line).collect::<String>());
+            head = head.child(copy_button(t, ("ld-item", n), Some(t!("Copy issues", "Copier les problèmes")), t!("Copy this item's issues and fixes", "Copier les problèmes et correctifs de cet élément"), text, t!("Issues copied", "Problèmes copiés")));
+        }
+        let mut c = t.surface(div()).px_5().py(px(18.)).flex().flex_col().gap_3().min_w_0().child(head);
+        let mut fields = div().flex().flex_col().gap(px(3.));
+        for (k, v) in &item.fields {
+            fields = fields.child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .text_size(px(12.5))
+                    .child(div().flex_none().w(px(150.)).truncate().text_color(t.muted).font_weight(FontWeight::SEMIBOLD).child(k.clone()))
+                    .child(div().flex_1().min_w_0().truncate().child(v.clone())),
+            );
+        }
+        c = c.child(fields);
+        if item.findings.is_empty() {
+            c = c.child(check_row(t, Some(true), t!("No problems found", "Aucun problème trouvé"), None));
+        }
+        let mut sorted: Vec<&crate::jsonld::Finding> = item.findings.iter().collect();
+        sorted.sort_by_key(|f| f.severity);
+        for f in sorted {
+            c = c.child(finding_row(t, f));
+        }
+        col_el = col_el.child(c);
+    }
+
+    let fixed: Vec<(usize, &(String, Vec<String>))> = ld.fixed.iter().enumerate().filter_map(|(n, f)| f.as_ref().map(|f| (n + 1, f))).collect();
+    if !fixed.is_empty() {
+        let mut c = card(t, t!("Corrected blocks", "Blocs corrigés"))
+            .child(empty(t, t!("Automatic fixes are applied; \"TODO\" marks a value only you can fill in. Replace the page's block with this one.", "Les correctifs automatiques sont appliqués ; « TODO » marque une valeur que vous seul pouvez remplir. Remplacez le bloc de la page par celui-ci.")));
+        for (block, (json, changes)) in fixed {
+            c = c
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(t.line)
+                        .child(div().font_weight(FontWeight::BOLD).child(tf!("Block {block}", "Bloc {block}")))
+                        .child(copy_button(t, ("ld-fixed", block), Some(t!("Copy corrected block", "Copier le bloc corrigé")), t!("Copy the corrected <script> block", "Copier le bloc <script> corrigé"), json.clone(), t!("Corrected block copied", "Bloc corrigé copié"))),
+                )
+                .child(div().text_sm().text_color(t.muted).child(changes.iter().map(|c| format!("• {c}")).collect::<Vec<_>>().join("\n")))
+                .child(code_box(t, json, 40));
+        }
+        col_el = col_el.child(c);
+    }
+
+    if !ld.suggestions.is_empty() {
+        let mut c = card(t, t!("Missing structured data", "Données structurées manquantes"));
+        for (n, g) in ld.suggestions.iter().enumerate() {
+            c = c
+                .child(
+                    row(t, t.accent, g.title.clone(), Some(g.why.clone()), None)
+                        .child(copy_button(t, ("ld-suggest", n), Some(t!("Copy block", "Copier le bloc")), t!("Copy this ready-made block; fill in the TODO values", "Copier ce bloc prêt à l'emploi ; remplissez les valeurs TODO"), g.json.clone(), t!("Block copied", "Bloc copié"))),
+                )
+                .child(code_box(t, &g.json, 30));
+        }
+        col_el = col_el.child(c);
+    }
+    if !ld.microdata.is_empty() || ld.rdfa > 0 {
+        let mut c = card(t, t!("Other formats", "Autres formats"));
+        if !ld.microdata.is_empty() {
+            c = c.child(row(t, t.accent, t!("Microdata", "Microdonnées"), Some(ld.microdata.join(", ")), None));
+        }
+        if ld.rdfa > 0 {
+            c = c.child(row(t, t.accent, "RDFa", None, Some(tf!("{} elements", "{} éléments", ld.rdfa))));
+        }
+        col_el = col_el.child(c);
+    }
+    col_el.into_any_element()
+}
+
 fn links(t: &Theme, r: &AuditResult) -> AnyElement {
     let li = Value::Object(obj(&r.audit, "linkIntel").clone());
     let regions = Value::Object(obj(&li, "regions").clone());
@@ -1934,7 +2244,7 @@ fn a11y_row(t: &Theme, item: &Value, shot: Option<std::sync::Arc<gpui::Image>>, 
                             .h(f(b[3]) + px(6.))
                             .rounded(px(4.))
                             .border(px(2.5))
-                            .border_color(gpui::rgb(0xDB333D)),
+                            .border_color(t.focus),
                     )
                 });
             div()
@@ -1975,7 +2285,7 @@ fn a11y_row(t: &Theme, item: &Value, shot: Option<std::sync::Arc<gpui::Image>>, 
         .text_size(px(10.5))
         .font_weight(FontWeight::BOLD)
         .bg(gpui::rgb(if fails { 0xF6DEDD } else { 0xF7E9D3 }))
-        .text_color(if fails { t.bad } else { gpui::rgb(0xA8701F).into() })
+        .text_color(if fails { t.bad } else { t.warn_text })
         .child(if fails { t!("FAILS", "ÉCHEC") } else { t!("WARNING", "AVERTISSEMENT") });
     let mut text = div()
         .flex_1()

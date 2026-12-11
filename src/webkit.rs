@@ -55,7 +55,12 @@ impl Worker {
 
     /// Runs the audit script; resolves to its JSON string.
     pub fn run_audit(&self) -> oneshot::Receiver<Result<String, String>> {
-        self.call_async(&format!("return await {AUDIT_SCRIPT}"))
+        // The browser's audit script stays as it is; the JSON-LD details are added next to it.
+        self.call_async(&format!(
+            "const __r = await {AUDIT_SCRIPT}; let __a; try {{ __a = JSON.parse(__r); }} catch (e) {{ return __r; }} \
+             try {{ __a.jsonLd = {}; }} catch (e) {{}} return JSON.stringify(__a);",
+            crate::jsonld::COLLECT_JS
+        ))
     }
 
     /// Scrolls the audit script's `index`-th flagged element to the middle of the page and

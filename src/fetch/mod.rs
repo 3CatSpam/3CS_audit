@@ -223,6 +223,57 @@ fn is_hidden_input(d: &Doc, e: usize) -> bool {
 fn meta_named(d: &Doc, name: &str) -> Option<usize> {
     d.tagged(&["meta"]).find(|&m| attr_is(d, m, "name", name))
 }
+/// What the JSON-LD analyser needs (the WebKit engine collects the same with `jsonld::COLLECT_JS`).
+fn json_ld(d: &Doc, blocks: &[usize], resolve: &dyn Fn(&str) -> Option<Url>, body: usize) -> Value {
+    let clip = |s: String, n: usize| if s.len() > n { s.chars().take(n).collect() } else { s };
+    let prop = |p: &str| {
+        d.tagged(&["meta"])
+            .find(|&m| d.attr(m, "property").is_some_and(|v| v.eq_ignore_ascii_case(p)))
+            .and_then(|m| d.attr(m, "content"))
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let abs = |u: &str| if u.is_empty() { String::new() } else { resolve(u).map(|u| u.to_string()).unwrap_or_default() };
+    let mut microdata: Vec<String> = Vec::new();
+    for e in d.all().filter(|&e| d.has(e, "itemscope") && d.has(e, "itemtype")) {
+        if d.ancestors(e).any(|a| d.has(a, "itemscope")) {
+            continue;
+        }
+        let t = d.attr(e, "itemtype").unwrap_or("").split_whitespace().next().unwrap_or("");
+        let t = t.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").trim_start_matches("schema.org/").to_string();
+        if !t.is_empty() && !microdata.contains(&t) && microdata.len() < 20 {
+            microdata.push(t);
+        }
+    }
+    let icon = d
+        .tagged(&["link"])
+        .find(|&l| rel_has(d, l, "apple-touch-icon"))
+        .or_else(|| d.tagged(&["link"]).find(|&l| rel_has(d, l, "icon")))
+        .and_then(|l| d.attr(l, "href"))
+        .unwrap_or("");
+    let crumb = |v: Option<&str>| v.is_some_and(|v| v.to_lowercase().contains("breadcrumb"));
+    let text = d.inner_text(body).split_whitespace().collect::<Vec<_>>().join(" ");
+    json!({
+        "blocks": blocks.iter().take(40).map(|&s| json!({ "text": clip(d.text_content(s), 200_000) })).collect::<Vec<_>>(),
+        "microdata": microdata,
+        "rdfa": d.all().filter(|&e| d.has(e, "typeof")).count(),
+        "page": {
+            "ogType": prop("og:type"),
+            "ogTitle": prop("og:title"),
+            "ogSiteName": prop("og:site_name"),
+            "ogImage": abs(&prop("og:image")),
+            "published": prop("article:published_time"),
+            "modified": prop("article:modified_time"),
+            "price": Some(prop("product:price:amount")).filter(|p| !p.is_empty()).unwrap_or_else(|| prop("og:price:amount")),
+            "currency": Some(prop("product:price:currency")).filter(|p| !p.is_empty()).unwrap_or_else(|| prop("og:price:currency")),
+            "icon": abs(icon),
+            "breadcrumbNav": d.all().any(|e| crumb(d.attr(e, "aria-label")) || crumb(d.attr(e, "class")) || crumb(d.attr(e, "id"))),
+            "text": clip(text, 80_000),
+        },
+    })
+}
+
 fn meta_content(d: &Doc, name: &str) -> String {
     meta_named(d, name).and_then(|m| d.attr(m, "content")).unwrap_or("").to_string()
 }
@@ -720,6 +771,7 @@ fn measure(d: &Doc, page: &Page) -> Map<String, Value> {
         json!(links.iter().filter(|&&a| d.text_content(a).trim().is_empty() && !truthy(d, a, "aria-label") && !has_img_alt(d, a, false)).count()),
     );
     set("genericLinks", json!(links.iter().filter(|&&a| generic_anchor(d.text_content(a).trim())).count()));
+    set("jsonLd", json_ld(d, &ld_json, &resolve, body));
     set("structuredData", json!(ld_json.len()));
     set("invalidStructuredData", json!(ld_json.iter().filter(|&&s| serde_json::from_str::<Value>(&d.text_content(s)).is_err()).count()));
     let meta_prop = |p: &str| d.tagged(&["meta"]).any(|m| d.attr(m, "property") == Some(p));

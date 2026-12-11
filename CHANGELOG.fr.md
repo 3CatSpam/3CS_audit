@@ -2,6 +2,14 @@
 
 Version française de `CHANGELOG.md` : mêmes sections, même ordre.
 
+## 0.6.1
+
+- Données structurées : une vérification complète du JSON-LD. Elle indique la ligne exacte d'une erreur de syntaxe et la répare, vérifie chaque type et chaque propriété avec schema.org, applique les règles des résultats enrichis de Google (produits, articles, fils d'Ariane, recettes, événements, offres d'emploi, FAQ, établissements locaux, etc.), contrôle les dates, prix, devises, URL et notes, et compare le balisage avec ce que la page affiche.
+- Chaque problème est accompagné de son correctif, d'une copie corrigée du bloc à recoller, et de blocs prêts à l'emploi pour les données structurées qui manquent à la page.
+- Mode sombre : Présentation ▸ Apparence, ou suivre le système.
+- Audits récents : retirez-en un avec son bouton ×, ou faites un clic droit pour l'ouvrir, le retirer ou tout effacer.
+- Sur Mac, l'installation se fait depuis un DMG.
+
 ## 0.6.0
 
 - Version française : Présentation ▸ Langue, ou suivre la langue du système.

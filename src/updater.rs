@@ -4,8 +4,9 @@
 //! turned on "Check Automatically"). A release must attach the platform asset below; its
 //! SHA-256 (from GitHub's asset `digest`) is verified before anything is replaced.
 //!
-//! Release layout: tag `v1.2.3` (semver), assets `3CS-Audit-macOS.zip` (zipped .app) and
-//! `3CS-Audit-Windows.exe`. `.github/workflows/release.yml` builds exactly these.
+//! Release layout: tag `v1.2.3` (semver), assets `3CS-Audit-macOS.dmg` (the installer disk
+//! image, see dmg.sh) and `3CS-Audit-Windows.exe`. `.github/workflows/release.yml` builds
+//! exactly these. Releases up to 0.6.0 shipped a zipped .app, which still installs.
 
 use std::{
     io::Read as _,
@@ -25,7 +26,7 @@ pub const REPO: &str = match option_env!("THREECS_AUDIT_REPO") {
 };
 
 #[cfg(target_os = "macos")]
-pub const ASSET: &str = "3CS-Audit-macOS.zip";
+pub const ASSET: &str = "3CS-Audit-macOS.dmg";
 #[cfg(not(target_os = "macos"))]
 pub const ASSET: &str = "3CS-Audit-Windows.exe";
 
@@ -35,6 +36,8 @@ pub struct Release {
     pub notes: String,
     pub page: String,
     pub asset_url: String,
+    /// The matched asset's file name (its extension says how to unpack it).
+    pub asset_name: String,
     pub size: u64,
     /// Lowercase hex SHA-256, when GitHub provides it.
     pub sha256: Option<String>,
@@ -55,7 +58,7 @@ fn parse_version(tag: &str) -> Option<semver::Version> {
 
 /// Hand-uploaded assets keep their file name, except that GitHub turns spaces into dots.
 #[cfg(target_os = "macos")]
-const ASSET_ALIASES: &[&str] = &[ASSET, "3CS.Audit.app.zip", "3CS-Audit.app.zip"];
+const ASSET_ALIASES: &[&str] = &[ASSET, "3CS-Audit-macOS.zip", "3CS.Audit.app.zip", "3CS-Audit.app.zip"];
 #[cfg(not(target_os = "macos"))]
 const ASSET_ALIASES: &[&str] = &[ASSET, "3CS.Audit.exe", "3CS-Audit.exe", "threecs-audit.exe"];
 
@@ -95,6 +98,7 @@ fn parse_release(v: &Value) -> Result<Option<Release>, String> {
         notes: v["body"].as_str().unwrap_or("").trim().to_string(),
         page: v["html_url"].as_str().unwrap_or("").to_string(),
         asset_url: asset["browser_download_url"].as_str().unwrap_or("").to_string(),
+        asset_name: asset["name"].as_str().unwrap_or(ASSET).to_string(),
         size: asset["size"].as_u64().unwrap_or(0),
         sha256: asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_lowercase),
     }))
@@ -155,10 +159,10 @@ pub fn install(rel: &Release) -> Result<PathBuf, String> {
 
 #[cfg(target_os = "macos")]
 fn install_staged(rel: &Release, bundle: &Path, stage: &Path) -> Result<(), String> {
-    let zip = stage.join(ASSET);
-    download(rel, &zip)?;
+    let file = stage.join(&rel.asset_name);
+    download(rel, &file)?;
     let out = stage.join("unpacked");
-    let ok = std::process::Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip).arg(&out).status().is_ok_and(|s| s.success());
+    let ok = if rel.asset_name.ends_with(".dmg") { copy_from_dmg(&file, &stage.join("mount"), &out) } else { unzip(&file, &out) };
     if !ok {
         return Err(t!("Couldn't unpack the update.", "Impossible de décompresser la mise à jour.").into());
     }
@@ -175,6 +179,37 @@ fn install_staged(rel: &Release, bundle: &Path, stage: &Path) -> Result<(), Stri
         return Err(tf!("Couldn't put the new app in place: {e}", "Impossible d'installer la nouvelle application : {e}"));
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn unzip(zip: &Path, out: &Path) -> bool {
+    std::process::Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(zip).arg(out).status().is_ok_and(|s| s.success())
+}
+
+/// Mounts the installer image privately (not shown in Finder), copies its .app out, unmounts.
+#[cfg(target_os = "macos")]
+fn copy_from_dmg(dmg: &Path, mount: &Path, out: &Path) -> bool {
+    use std::process::{Command, Stdio};
+    let attached = Command::new("/usr/bin/hdiutil")
+        .args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"])
+        .arg(mount)
+        .arg(dmg)
+        .stdout(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !attached {
+        return false;
+    }
+    let app = std::fs::read_dir(mount)
+        .ok()
+        .and_then(|d| d.filter_map(Result::ok).map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "app") && !p.is_symlink()));
+    let copied = app.is_some_and(|app| {
+        let _ = std::fs::create_dir_all(out);
+        let dest = out.join(app.file_name().unwrap_or_default());
+        Command::new("/usr/bin/ditto").arg(&app).arg(dest).status().is_ok_and(|s| s.success())
+    });
+    let _ = Command::new("/usr/bin/hdiutil").args(["detach", "-force"]).arg(mount).stdout(Stdio::null()).status();
+    copied
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -241,5 +276,32 @@ mod tests {
         assert!(parse_release(&json!({ "tag_name": "latest" })).is_err());
         assert_eq!(parse_version("v0.5"), Some(semver::Version::new(0, 5, 0)));
         assert_eq!(parse_version("2"), Some(semver::Version::new(2, 0, 0)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prefers_the_dmg_but_takes_an_old_zip() {
+        let asset = |name: &str| json!({ "name": name, "browser_download_url": "https://github.com/x/y/releases/download/a", "size": 3 });
+        let both = json!({ "tag_name": "v99.0.0", "assets": [asset("3CS-Audit-macOS.zip"), asset(ASSET)] });
+        assert_eq!(parse_release(&both).unwrap().unwrap().asset_name, ASSET);
+        let zip_only = json!({ "tag_name": "v99.0.0", "assets": [asset("3CS-Audit-macOS.zip")] });
+        assert_eq!(parse_release(&zip_only).unwrap().unwrap().asset_name, "3CS-Audit-macOS.zip");
+    }
+
+    /// Unpacks the installer that ./dmg.sh builds; skipped when it hasn't been built.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn copies_the_app_out_of_the_dmg() {
+        let dmg = Path::new(env!("CARGO_MANIFEST_DIR")).join("dist/3CS-Audit-macOS.dmg");
+        if !dmg.is_file() {
+            return;
+        }
+        let stage = std::env::temp_dir().join(format!("3cs-audit-dmg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stage);
+        std::fs::create_dir_all(&stage).unwrap();
+        assert!(copy_from_dmg(&dmg, &stage.join("mount"), &stage.join("out")));
+        assert!(stage.join("out/3CS Audit.app/Contents/MacOS/3CS Audit").is_file());
+        assert!(!stage.join("out/Applications").exists());
+        let _ = std::fs::remove_dir_all(&stage);
     }
 }
