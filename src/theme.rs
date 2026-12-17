@@ -167,7 +167,6 @@ impl Theme {
             .rounded(px(self.radius))
             .border_1()
             .border_color(self.line)
-            .shadow(vec![Self::shadow(14., 34., 0.05)])
     }
 
     /// Inputs and secondary controls (`.search`).

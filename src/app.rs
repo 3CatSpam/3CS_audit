@@ -102,6 +102,52 @@ fn decode_shots(audit: &Value) -> Vec<Option<std::sync::Arc<gpui::Image>>> {
 /// `a11yShots`. Each issue gets `shotBox` (the element, in the shot's CSS px) and
 /// `shotSize` so the view can outline it.
 #[cfg(target_os = "macos")]
+/// Timings that vary from one load to the next.
+#[cfg(target_os = "macos")]
+const TIMINGS: [&str; 4] = ["fcp", "ttfb", "lcp", "cls"];
+
+/// Runs the page two more times in fresh private views and writes the median of the load
+/// timings and web vitals into `first`'s audit, so one slow or lucky load doesn't set the score.
+/// `perfRuns` records how many loads fed the median.
+#[cfg(target_os = "macos")]
+async fn median_timings(cx: &mut gpui::AsyncWindowContext, url: &str, first: String) -> String {
+    let Ok(mut audit) = serde_json::from_str::<Value>(&first) else { return first };
+    let mut runs = vec![audit.clone()];
+    for _ in 0..2 {
+        let Ok(worker) = Worker::load(url) else { break };
+        let started = Instant::now();
+        while worker.is_loading() && started.elapsed() < Duration::from_secs(45) {
+            cx.background_executor().timer(Duration::from_millis(150)).await;
+        }
+        cx.background_executor().timer(Duration::from_millis(worker.settle_ms())).await;
+        if let Some(run) = worker.run_audit().await.ok().and_then(Result::ok).and_then(|j| serde_json::from_str::<Value>(&j).ok()) {
+            // A load that failed (no URL back) must not drag the median.
+            if run.get("url").and_then(Value::as_str).is_some_and(|u| u.starts_with("http") || u.starts_with("file")) {
+                runs.push(run);
+            }
+        }
+    }
+    if runs.len() < 2 {
+        return first;
+    }
+    let median = |values: Vec<f64>| -> Option<f64> {
+        let mut v = values;
+        v.sort_by(|a, b| a.total_cmp(b));
+        (!v.is_empty()).then(|| if v.len() % 2 == 1 { v[v.len() / 2] } else { (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2.0 })
+    };
+    for key in TIMINGS {
+        let values: Vec<f64> = runs.iter().filter_map(|r| r.pointer(&format!("/extras/vitals/{key}")).and_then(Value::as_f64)).collect();
+        if let (Some(m), Some(slot)) = (median(values), audit.pointer_mut(&format!("/extras/vitals/{key}"))) {
+            *slot = if key == "cls" { serde_json::json!((m * 1000.0).round() / 1000.0) } else { serde_json::json!(m.round() as i64) };
+        }
+    }
+    if let Some(m) = median(runs.iter().filter_map(|r| r.get("loadMS").and_then(Value::as_f64)).collect()) {
+        audit["loadMS"] = serde_json::json!(m.round() as i64);
+    }
+    audit["perfRuns"] = serde_json::json!(runs.len());
+    audit.to_string()
+}
+
 async fn capture_shots(this: &gpui::WeakEntity<AuditApp>, cx: &mut gpui::AsyncWindowContext, json: String) -> String {
     use base64::Engine as _;
     let Ok(mut audit) = serde_json::from_str::<Value>(&json) else { return json };
@@ -385,6 +431,14 @@ impl AuditApp {
             let outcome = match outcome {
                 Ok(json) => Ok(capture_shots(&this, cx, json).await),
                 failed => failed,
+            };
+            // One cold load is noisy: load twice more and keep the median of each timing.
+            #[cfg(target_os = "macos")]
+            let outcome = match outcome {
+                Ok(json) if this.update(cx, |this, _| this.worker.as_ref().and_then(Worker::web).is_some()).unwrap_or(false) => {
+                    Ok(median_timings(cx, &url, json).await)
+                }
+                other => other,
             };
             let _ = this.update_in(cx, |this, window, cx| this.finish(outcome, window, cx));
         }));
@@ -1114,7 +1168,7 @@ impl Render for AuditApp {
                             .child(div().text_xs().text_color(t.muted).child(short_url(&s(&r.audit, "url")))),
                     )
                     .child(match v {
-                        View::Overview => overview(&t, r),
+                        View::Overview => overview(&t, r, cx),
                         View::Issues => issues(&t, r),
                         View::Performance => performance(&t, r),
                         View::Crawl => crawl(&t, r),
@@ -1652,11 +1706,19 @@ fn welcome(t: &Theme, prefs: &Prefs) -> Div {
         .child(recent)
 }
 
-fn overview(t: &Theme, r: &AuditResult) -> AnyElement {
+fn overview(t: &Theme, r: &AuditResult, cx: &mut Context<AuditApp>) -> AnyElement {
     let a = &r.audit;
     let e = &r.eval;
     let mut cats = grid(5);
-    for (name, score) in &e.category_scores {
+    for (idx, (name, score)) in e.category_scores.iter().enumerate() {
+        // Each score card opens the report section that explains it.
+        let target = match *name {
+            "Performance" => View::Performance,
+            "Accessibility" => View::Accessibility,
+            "SEO" => View::Crawl,
+            "Agentic Browsing" => View::StructuredData,
+            _ => View::Issues,
+        };
         cats = cats.child(
             col(t.surface(div()), 150.)
                 .px_2()
@@ -1665,6 +1727,9 @@ fn overview(t: &Theme, r: &AuditResult) -> AnyElement {
                 .flex_col()
                 .items_center()
                 .gap_2()
+                .id(("category", idx))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.set_view(target, cx)))
                 .child(ring(t, *score, 84., 8., 25.))
                 .child(div().mt_1().font_weight(FontWeight::BOLD).text_center().child(evaluator::category_name(name)))
                 .child(div().text_xs().text_color(t.muted).child(grade(*score))),
@@ -1838,11 +1903,17 @@ fn performance(t: &Theme, r: &AuditResult) -> AnyElement {
     if scripts.is_empty() && css.is_empty() {
         blocking = blocking.child(empty(t, t!("Nothing blocks the first render.", "Rien ne bloque le premier rendu.")));
     }
-    for sitem in scripts.iter().take(10) {
-        blocking = blocking.child(row(t, t.warn, s(sitem, "u"), Some("script".into()), dbl(sitem, "kb").map(|k| tf!("{} KB", "{} Ko", evaluator::fmt_f(k)))));
-    }
-    for c in css.iter().take(10) {
-        blocking = blocking.child(row(t, t.warn, s(c, "u"), Some("stylesheet".into()), dbl(c, "kb").map(|k| tf!("{} KB", "{} Ko", evaluator::fmt_f(k)))));
+    // Biggest first, scripts and stylesheets together. Sizes WebKit hides for cross-origin
+    // files come back as 0 and are treated as unknown (listed last, no size shown).
+    let mut blockers: Vec<(&Value, &str, Option<f64>)> = scripts
+        .iter()
+        .map(|x| (x, "script", dbl(x, "kb")))
+        .chain(css.iter().map(|x| (x, "stylesheet", dbl(x, "kb"))))
+        .map(|(x, kind, kb)| (x, kind, kb.filter(|k| *k > 0.0)))
+        .collect();
+    blockers.sort_by(|a, b| b.2.unwrap_or(-1.0).total_cmp(&a.2.unwrap_or(-1.0)));
+    for (item, kind, kb) in blockers.into_iter().take(20) {
+        blocking = blocking.child(row(t, t.warn, s(item, "u"), Some(kind.into()), kb.map(|k| tf!("{} KB", "{} Ko", evaluator::fmt_f(k)))));
     }
 
     let lazy = card(t, t!("Loading hints", "Chargement différé"))

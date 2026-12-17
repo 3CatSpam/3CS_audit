@@ -3,6 +3,14 @@
 The app shows the section for its own version once after an update (Help ▸ What's New shows it
 again), and the release workflow uses it as the GitHub release notes. Keep `CHANGELOG.fr.md` in step.
 
+## 0.9.8
+
+- The five score cards on the Overview open the report section that explains them.
+- Performance on macOS: the page is loaded three times and the median of the load time and web vitals is kept, so one slow or lucky load no longer sets the score.
+- Windows: the quick engine now downloads the files the page references, so transfer size and load time are measured and count in the score. Paint timings, contrast and tap-target sizes still need a rendered page and stay out of the score.
+- Render-blocking list: scripts and stylesheets are sorted by size, biggest first. Sizes the browser hides for third-party files are left blank instead of showing 0.0.
+- Cards no longer cast a drop shadow, which made the background look uneven around them.
+
 ## 0.6.2
 
 - Address autocompletion: as you type, the address field completes from your recent audits, a list of well-known sites and online suggestions (`inst` gives instagram.com), with a list of matches below it. Tab, → or End keeps the completion, ↑/↓ move through the list, Esc closes it. Online suggestions send only the name typed; turn them off in the app menu with Suggest Sites Online.

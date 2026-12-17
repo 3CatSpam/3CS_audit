@@ -519,6 +519,7 @@ impl Tally {
 // The audit
 
 fn audit(target: &Url, progress: &AtomicU8, cancelled: &AtomicBool) -> Result<String, String> {
+    let started = Instant::now();
     let agent = crate::net::agent(Duration::from_secs(30));
     progress.store(5, Ordering::Relaxed);
     let page = fetch_page(&agent, target)?;
@@ -528,11 +529,79 @@ fn audit(target: &Url, progress: &AtomicU8, cancelled: &AtomicBool) -> Result<St
     progress.store(40, Ordering::Relaxed);
     let doc = Doc::parse(&page.body);
     let mut report = measure(&doc, &page);
+    progress.store(50, Ordering::Relaxed);
+    let res: Vec<(String, String)> = report
+        .remove("_res")
+        .and_then(|v| serde_json::from_value::<Vec<(String, String)>>(v).ok())
+        .unwrap_or_default();
+    if matches!(page.url.scheme(), "http" | "https") {
+        let m = measure_resources(&agent, &res, page.html_bytes, started, cancelled);
+        report.insert("transferKB".into(), json!((m.bytes as f64 / 1024.0).round() as i64));
+        report.insert("loadMS".into(), json!(m.load_ms));
+        report.insert("unmeasured".into(), json!(UNMEASURED.iter().filter(|k| !matches!(**k, "loadMS" | "transferKB")).collect::<Vec<_>>()));
+        if let Some(Value::Object(b)) = report.get_mut("resourceBreakdown") {
+            for (kind, kb) in m.kb_by_kind {
+                if let Some(e) = b.get_mut(&kind) {
+                    e["kb"] = json!(round1(kb));
+                }
+            }
+        }
+    }
     progress.store(55, Ordering::Relaxed);
     let extras = network_extras(&agent, &doc, &page, &report, progress, cancelled);
     report.insert("extras".into(), extras);
     progress.store(100, Ordering::Relaxed);
     Ok(Value::Object(report).to_string())
+}
+
+struct ResourceTotals {
+    /// Bytes on the wire for the page and everything the markup references.
+    bytes: usize,
+    /// Milliseconds from the first request until the last referenced resource arrived.
+    load_ms: i64,
+    kb_by_kind: Vec<(String, f64)>,
+}
+
+/// Downloads what the markup references (8 at a time, like a browser's connection pool) to get a
+/// real transfer size and network load time without rendering. Script execution and
+/// resources requested by scripts are not included, so this is a floor, not a render time.
+fn measure_resources(agent: &ureq::Agent, res: &[(String, String)], html_bytes: usize, started: Instant, cancelled: &AtomicBool) -> ResourceTotals {
+    const MAX_RESOURCES: usize = 150;
+    let list: Vec<&(String, String)> = res.iter().take(MAX_RESOURCES).collect();
+    let next = AtomicUsize::new(0);
+    let sizes: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    std::thread::scope(|scope| {
+        for _ in 0..8.min(list.len()) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= list.len() || cancelled.load(Ordering::Relaxed) || Instant::now() > deadline {
+                        return;
+                    }
+                    let Ok(mut resp) = agent.get(&list[i].0).config().timeout_global(Some(Duration::from_secs(15))).build().call() else { continue };
+                    if resp.status().as_u16() >= 400 {
+                        continue;
+                    }
+                    let advertised = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
+                    let Ok(body) = resp.body_mut().with_config().limit(10 << 20).read_to_vec() else { continue };
+                    sizes.lock().unwrap().push((i, advertised.unwrap_or(body.len())));
+                }
+            });
+        }
+    });
+    let sizes = sizes.into_inner().unwrap_or_default();
+    let mut kinds: Vec<(String, f64)> = Vec::new();
+    let mut bytes = html_bytes;
+    for (i, n) in sizes {
+        bytes += n;
+        let kind = &list[i].1;
+        match kinds.iter_mut().find(|k| &k.0 == kind) {
+            Some(k) => k.1 += n as f64 / 1024.0,
+            None => kinds.push((kind.clone(), n as f64 / 1024.0)),
+        }
+    }
+    ResourceTotals { bytes, load_ms: started.elapsed().as_millis() as i64, kb_by_kind: kinds }
 }
 
 fn measure(d: &Doc, page: &Page) -> Map<String, Value> {
@@ -1017,6 +1086,8 @@ fn measure(d: &Doc, page: &Page) -> Map<String, Value> {
     set("resources", json!(resources.len()));
     set("transferKB", json!((page.html_bytes as f64 / 1024.0).round() as i64));
     set("loadMS", json!(0));
+    // Handed to `audit`, which downloads them to measure transfer size and load time.
+    set("_res", json!(resources.iter().map(|(u, k)| json!([u.as_str(), k])).collect::<Vec<_>>()));
     set("trackers", json!(trackers));
     set("engine", json!("fetch"));
     set("unmeasured", json!(UNMEASURED));

@@ -2,6 +2,14 @@
 
 Version française de `CHANGELOG.md` : mêmes sections, même ordre.
 
+## 0.9.8
+
+- Les cinq cartes de score de la vue d'ensemble ouvrent la section du rapport qui les explique.
+- Performance sur macOS : la page est chargée trois fois et la médiane du temps de chargement et des Web Vitals est conservée, pour qu'un chargement lent ou chanceux ne fixe plus le score.
+- Windows : le moteur rapide télécharge maintenant les fichiers référencés par la page ; le poids transféré et le temps de chargement sont donc mesurés et comptent dans le score. Les temps d'affichage, le contraste et la taille des cibles tactiles nécessitent toujours une page rendue et restent hors score.
+- Liste « Bloquant le rendu » : scripts et feuilles de style sont triés par taille, du plus gros au plus petit. Les tailles que le navigateur masque pour les fichiers tiers restent vides au lieu d'afficher 0.0.
+- Les cartes n'ont plus d'ombre portée, qui donnait un fond inégal autour d'elles.
+
 ## 0.6.2
 
 - Saisie semi-automatique des adresses : pendant la frappe, le champ d'adresse complète à partir de vos audits récents, d'une liste de sites connus et de suggestions en ligne (`inst` donne instagram.com), avec la liste des correspondances en dessous. Tab, → ou Fin garde la suggestion, ↑/↓ parcourent la liste, Échap la ferme. Les suggestions en ligne n'envoient que le nom saisi ; désactivez-les dans le menu de l'app avec Suggérer des sites en ligne.
