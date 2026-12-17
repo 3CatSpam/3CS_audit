@@ -19,7 +19,7 @@ pub enum Kid {
     Text(String),
 }
 
-/// Element 0 is the document; every other element follows in document order.
+/// Element 0 is the document; every other element follows in document's order.
 pub struct Doc {
     pub els: Vec<El>,
 }
