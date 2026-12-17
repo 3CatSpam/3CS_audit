@@ -2,7 +2,7 @@
 
 Version française de `CHANGELOG.md` : mêmes sections, même ordre.
 
-## 0.9.8
+## 0.6.3
 
 - Les cinq cartes de score de la vue d'ensemble ouvrent la section du rapport qui les explique.
 - Performance sur macOS : la page est chargée trois fois et la médiane du temps de chargement et des Web Vitals est conservée, pour qu'un chargement lent ou chanceux ne fixe plus le score.

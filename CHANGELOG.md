@@ -3,7 +3,7 @@
 The app shows the section for its own version once after an update (Help ▸ What's New shows it
 again), and the release workflow uses it as the GitHub release notes. Keep `CHANGELOG.fr.md` in step.
 
-## 0.9.8
+## 0.6.3
 
 - The five score cards on the Overview open the report section that explains them.
 - Performance on macOS: the page is loaded three times and the median of the load time and web vitals is kept, so one slow or lucky load no longer sets the score.
