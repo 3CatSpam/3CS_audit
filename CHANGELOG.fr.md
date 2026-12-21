@@ -2,6 +2,15 @@
 
 Version française de `CHANGELOG.md` : mêmes sections, même ordre.
 
+## 0.6.4
+
+- Comparer avec Lighthouse : un nouveau bouton lance Lighthouse de Google sur cet ordinateur et affiche ses scores et contrôles à côté de ceux de 3CS. Il faut Node.js et Google Chrome.
+- Le guide de notation indique maintenant quel contrôle 3CS correspond à quel audit Lighthouse, et ce que seul l'un des deux vérifie.
+- Les anciennes pages à cadres (framesets) sont maintenant lues à travers leurs cadres. Elles n'affichaient ni mots, ni liens, ni images.
+- macOS : un temps de réponse du serveur inconnu de WebKit est indiqué n/d au lieu de 0 ms.
+- Windows : l'application se compile de nouveau. La version 0.6.3 est sortie sans téléchargement pour Windows.
+- Windows : les anciennes pages qui ne sont pas en UTF-8 gardent leurs lettres accentuées ; les mots sont donc comptés et comparés correctement.
+
 ## 0.6.3
 
 - Les cinq cartes de score de la vue d'ensemble ouvrent la section du rapport qui les explique.

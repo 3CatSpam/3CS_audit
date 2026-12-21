@@ -159,7 +159,7 @@ fn fetch_page(agent: &ureq::Agent, url: &Url) -> Result<Page, String> {
             redirected: false,
             headers: vec![],
             html_bytes: bytes.len(),
-            body: String::from_utf8_lossy(&bytes).into_owned(),
+            body: decode_html(&bytes, ""),
             ttfb_ms: None,
         });
     }
@@ -177,15 +177,86 @@ fn fetch_page(agent: &ureq::Agent, url: &Url) -> Result<Page, String> {
         .map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
         .collect::<Vec<_>>();
     let bytes = resp.body_mut().with_config().limit(20 << 20).read_to_vec().map_err(|e| tf!("Couldn't read the page: {e}", "Impossible de lire la page : {e}"))?;
+    let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     Ok(Page {
         redirected: final_url.as_str() != url.as_str(),
         url: final_url,
         status: resp.status().as_u16(),
         headers,
         html_bytes: bytes.len(),
-        body: String::from_utf8_lossy(&bytes).into_owned(),
+        body: decode_html(&bytes, &content_type),
         ttfb_ms: Some(ttfb),
     })
+}
+
+/// Page bytes as text. Valid UTF-8 is taken as is; otherwise, pages that declare a Western
+/// charset or none at all (mostly old ones) are read as windows-1252, as browsers do. Other
+/// charsets aren't supported and keep replacement characters.
+fn decode_html(bytes: &[u8], content_type: &str) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    let label = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        let rest = s.split_once("charset").map(|(_, r)| r.trim_start().trim_start_matches('=').trim_start_matches([' ', '"', '\'']).to_string());
+        rest.map(|r| r.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect::<String>()).filter(|r| !r.is_empty())
+    };
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).into_owned();
+    let charset = label(content_type).or_else(|| label(&head)).unwrap_or_else(|| "windows-1252".into());
+    if !matches!(charset.as_str(), "windows-1252" | "cp1252" | "iso-8859-1" | "iso8859-1" | "latin1" | "iso-8859-15" | "us-ascii" | "ascii") {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—',
+        '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+    ];
+    bytes.iter().map(|&b| if (0x80..0xa0).contains(&b) { HIGH[(b - 0x80) as usize] } else { b as char }).collect()
+}
+
+/// Old `<frameset>` pages are empty themselves: the same-site frames' contents are moved into
+/// one body, as `assets/frames.js` does for WebKit. Returns the report's `frameset` entry.
+fn merge_frames(agent: &ureq::Agent, doc: &mut Doc, page: &mut Page, cancelled: &AtomicBool) -> Option<Value> {
+    const MAX_FRAMES: usize = 12;
+    let set = doc.first("frameset")?;
+    let list = |d: &Doc, base: &Url| -> Vec<(Option<Url>, String)> {
+        d.tagged(&["frame"]).map(|f| (d.val(f, "src").and_then(|s| base.join(s).ok()), d.val(f, "name").unwrap_or("frame").to_string())).collect()
+    };
+    let mut todo: std::collections::VecDeque<_> = list(doc, &page.url).into_iter().collect();
+    // The frameset becomes the page's body; its tags stay counted as deprecated markup.
+    doc.els[set].kids.clear();
+    doc.els[set].tag = "body".into();
+    let (mut total, mut read) = (todo.len(), 0);
+    let (mut main, mut most) = (String::new(), 0);
+    let mut seen = HashSet::new();
+    while let Some((src, name)) = todo.pop_front() {
+        let Some(src) = src.filter(|u| origin(u) == origin(&page.url)) else { continue };
+        if seen.len() >= MAX_FRAMES || cancelled.load(Ordering::Relaxed) || !seen.insert(src.to_string()) {
+            continue;
+        }
+        let Ok(frame) = fetch_page(agent, &src) else { continue };
+        if origin(&frame.url) != origin(&page.url) {
+            continue;
+        }
+        read += 1;
+        page.html_bytes += frame.html_bytes;
+        let inner = Doc::parse(&frame.body);
+        if inner.first("frameset").is_some() {
+            let more = list(&inner, &frame.url);
+            total += more.len();
+            todo.extend(more);
+            continue;
+        }
+        let class = format!("frame-{}", name.replace(|c: char| !c.is_alphanumeric() && c != '-' && c != '_', "-"));
+        let id = doc.els.len();
+        doc.els.push(html::El { tag: "div".into(), attrs: vec![("class".into(), class)], parent: set, kids: vec![], in_head: false });
+        doc.els[set].kids.push(html::Kid::El(id));
+        doc.graft(id, &inner, &frame.url);
+        let size = squash(&doc.inner_text(id)).len();
+        if main.is_empty() || size > most {
+            (main, most) = (frame.url.to_string(), size);
+        }
+    }
+    Some(json!({ "frames": total, "read": read, "main": main }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -522,13 +593,19 @@ fn audit(target: &Url, progress: &AtomicU8, cancelled: &AtomicBool) -> Result<St
     let started = Instant::now();
     let agent = crate::net::agent(Duration::from_secs(30));
     progress.store(5, Ordering::Relaxed);
-    let page = fetch_page(&agent, target)?;
+    let mut page = fetch_page(&agent, target)?;
     if cancelled.load(Ordering::Relaxed) {
         return Err(t!("Stopped.", "Arrêté.").into());
     }
     progress.store(40, Ordering::Relaxed);
-    let doc = Doc::parse(&page.body);
+    let mut doc = Doc::parse(&page.body);
+    let frameset = merge_frames(&agent, &mut doc, &mut page, cancelled);
     let mut report = measure(&doc, &page);
+    if let Some(f) = frameset {
+        report["deprecatedElements"] = json!(report["deprecatedElements"].as_i64().unwrap_or(0) + 1);
+        report["resources"] = json!(report["resources"].as_i64().unwrap_or(0) + f["read"].as_i64().unwrap_or(0));
+        report.insert("frameset".into(), f);
+    }
     progress.store(50, Ordering::Relaxed);
     let res: Vec<(String, String)> = report
         .remove("_res")
@@ -1431,6 +1508,35 @@ mod tests {
         assert!(!robots_match("/*.pdf$", "/a/b.pdf?x"));
         assert!(robots_match("/a*b", "/axxb/c"));
         assert!(!robots_match("/b", "/a"));
+    }
+
+    #[test]
+    fn reads_old_charsets() {
+        assert_eq!(decode_html("été".as_bytes(), "text/html; charset=iso-8859-1"), "été");
+        assert_eq!(decode_html(b"\xe9t\xe9 \x80", ""), "été €");
+        assert_eq!(decode_html(b"<meta charset=\"ISO-8859-1\">\xe9", "text/html"), "<meta charset=\"ISO-8859-1\">é");
+        assert!(decode_html(b"\xe9", "text/html; charset=utf-8").contains('\u{fffd}'));
+        assert!(decode_html(b"\xe9", "text/html; charset=shift_jis").contains('\u{fffd}'));
+    }
+
+    /// A frameset saved on disk: words, links and images come from the frames.
+    #[test]
+    fn merges_framesets() {
+        let dir = std::env::temp_dir().join(format!("3cs-frames-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("index.html"), "<html><head><title>Site</title></head><frameset cols='1,*'><frame src=menu.html name=left><frame src=sub/main.html><frame src='https://other.example/'></frameset><noframes><body>old</body></noframes></html>").unwrap();
+        std::fs::write(dir.join("menu.html"), "<html><head><title>menu</title></head><body><a href='sub/main.html'>Home page</a></body></html>").unwrap();
+        std::fs::write(dir.join("sub/main.html"), b"<html><head><title>m</title><script src=x.js></script></head><body><h1>Bienvenue</h1><p>derni\xe8re mise \xe0 jour</p><img src=a.png></body></html>").unwrap();
+        let r: Value = serde_json::from_str(&audit_blocking(Url::from_file_path(dir.join("index.html")).unwrap().as_str()).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(r["title"], "Site");
+        assert_eq!(r["wordCount"], 7);
+        assert_eq!(r["h1"], json!(["Bienvenue"]));
+        assert_eq!((&r["images"], &r["links"]), (&json!(1), &json!(1)));
+        assert_eq!(r["blockingScripts"], 0);
+        assert_eq!(r["deprecatedElements"], 4);
+        assert_eq!((&r["frameset"]["frames"], &r["frameset"]["read"]), (&json!(3), &json!(2)));
+        assert!(r["frameset"]["main"].as_str().unwrap().ends_with("sub/main.html"));
     }
 
     #[test]

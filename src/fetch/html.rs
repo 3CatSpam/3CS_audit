@@ -150,6 +150,41 @@ impl Doc {
     pub fn has_descendant(&self, id: usize, pred: impl Fn(usize) -> bool) -> bool {
         self.descendants(id).into_iter().any(pred)
     }
+    /// Copies the visible part of `other` (its body, plus its stylesheets and external
+    /// scripts) under `parent`. Addresses are made absolute with `base`, `other`'s own.
+    pub fn graft(&mut self, parent: usize, other: &Doc, base: &url::Url) {
+        for e in other.all().filter(|&e| other.els[e].in_head) {
+            if other.is(e, &["style", "link"]) || (other.is(e, &["script"]) && other.has(e, "src")) {
+                self.copy(parent, other, e, base);
+            }
+        }
+        self.copy_kids(parent, other, other.first("body").or(other.first("html")).unwrap_or(0), base);
+    }
+    fn copy_kids(&mut self, parent: usize, other: &Doc, from: usize, base: &url::Url) {
+        for kid in &other.els[from].kids {
+            match kid {
+                Kid::Text(t) => self.els[parent].kids.push(Kid::Text(t.clone())),
+                Kid::El(e) if other.els[*e].in_head || other.is(*e, &["head"]) => {}
+                Kid::El(e) => self.copy(parent, other, *e, base),
+            }
+        }
+    }
+    fn copy(&mut self, parent: usize, other: &Doc, e: usize, base: &url::Url) {
+        let mut attrs = other.els[e].attrs.clone();
+        for (k, v) in &mut attrs {
+            if matches!(k.as_str(), "href" | "src" | "action")
+                && !v.trim().is_empty()
+                && !v.trim().starts_with('#')
+                && let Ok(u) = base.join(v.trim())
+            {
+                *v = u.to_string();
+            }
+        }
+        let id = self.els.len();
+        self.els.push(El { tag: other.els[e].tag.clone(), attrs, parent, kids: vec![], in_head: false });
+        self.els[parent].kids.push(Kid::El(id));
+        self.copy_kids(id, other, e, base);
+    }
     /// DOM `textContent`.
     pub fn text_content(&self, id: usize) -> String {
         let mut out = String::new();

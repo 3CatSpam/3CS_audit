@@ -3,6 +3,15 @@
 The app shows the section for its own version once after an update (Help ▸ What's New shows it
 again), and the release workflow uses it as the GitHub release notes. Keep `CHANGELOG.fr.md` in step.
 
+## 0.6.4
+
+- Compare with Lighthouse: a new button runs Google's Lighthouse on this computer and shows its scores and checks next to 3CS's. It needs Node.js and Google Chrome.
+- The Scoring Guide now lists which 3CS check matches which Lighthouse audit, and what only one of them looks at.
+- Old pages built with framesets are now read through their frames. They used to show no words, links or images.
+- macOS: a server response time WebKit doesn't know is shown as n/a instead of 0 ms.
+- Windows: the app builds again. Version 0.6.3 came out without a Windows download.
+- Windows: older pages that aren't in UTF-8 keep their accented letters, so words are counted and compared correctly.
+
 ## 0.6.3
 
 - The five score cards on the Overview open the report section that explains them.

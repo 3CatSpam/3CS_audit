@@ -14,6 +14,7 @@ mod evaluator;
 mod fetch;
 mod input;
 mod jsonld;
+mod lighthouse;
 mod schema_vocab;
 mod sites;
 mod menubar;
@@ -46,6 +47,7 @@ actions!(
         NewAudit,
         RunAudit,
         Rerun,
+        RunLighthouse,
         StopAudit,
         CopyReport,
         CopyTips,
@@ -416,6 +418,7 @@ fn build_menus(cx: &App) -> Vec<Menu> {
             MenuItem::action(t!("Run Audit", "Lancer l'audit"), RunAudit),
             MenuItem::action(t!("Paste and Run Audit", "Coller et lancer l'audit"), PasteAndRun),
             MenuItem::action(t!("Re-run Audit", "Relancer l'audit"), Rerun),
+            MenuItem::action(t!("Compare with Lighthouse", "Comparer avec Lighthouse"), RunLighthouse),
             MenuItem::action(t!("Stop", "Arrêter"), StopAudit),
             MenuItem::separator(),
             MenuItem::action(t!("Save Audit…", "Enregistrer l'audit…"), SaveAudit),

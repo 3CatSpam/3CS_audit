@@ -14,6 +14,7 @@ use crate::{
     input::{NeedsCompletion, Submitted, TextInput},
     theme::Theme,
     engine::{self, Worker},
+    lighthouse::{self, Match, Verdict},
     menubar::{self, MenuBar},
     updater,
     *,
@@ -31,11 +32,12 @@ pub enum View {
     Links,
     Privacy,
     Passed,
+    Lighthouse,
     Guide,
 }
 
 impl View {
-    pub const ALL: [View; 11] = [
+    pub const ALL: [View; 12] = [
         View::Overview,
         View::Issues,
         View::Performance,
@@ -46,6 +48,7 @@ impl View {
         View::Links,
         View::Privacy,
         View::Passed,
+        View::Lighthouse,
         View::Guide,
     ];
 
@@ -61,6 +64,7 @@ impl View {
             View::Links => t!("Links", "Liens"),
             View::Privacy => t!("Privacy & Trackers", "Confidentialité et traceurs"),
             View::Passed => t!("Passed Checks", "Contrôles réussis"),
+            View::Lighthouse => t!("Lighthouse Comparison", "Comparaison Lighthouse"),
             View::Guide => t!("Scoring Guide", "Guide de notation"),
         }
     }
@@ -76,6 +80,12 @@ pub struct AuditResult {
     pub opened_from: Option<std::path::PathBuf>,
     /// Decoded `a11yShots`, by issue `shot` index.
     pub shots: Vec<Option<std::sync::Arc<gpui::Image>>>,
+}
+
+impl AuditResult {
+    fn key(&self) -> AuditKey {
+        (s(&self.audit, "url"), self.at.unix())
+    }
 }
 
 /// `a11yShots` holds JPEG/PNG data URLs (the browser's format too); empty where none.
@@ -98,10 +108,6 @@ fn decode_shots(audit: &Value) -> Vec<Option<std::sync::Arc<gpui::Image>>> {
         .unwrap_or_default()
 }
 
-/// macOS: screenshots each element the audit flagged, as the browser does, into
-/// `a11yShots`. Each issue gets `shotBox` (the element, in the shot's CSS px) and
-/// `shotSize` so the view can outline it.
-#[cfg(target_os = "macos")]
 /// Timings that vary from one load to the next.
 #[cfg(target_os = "macos")]
 const TIMINGS: [&str; 4] = ["fcp", "ttfb", "lcp", "cls"];
@@ -148,6 +154,10 @@ async fn median_timings(cx: &mut gpui::AsyncWindowContext, url: &str, first: Str
     audit.to_string()
 }
 
+/// macOS: screenshots each element the audit flagged, as the browser does, into
+/// `a11yShots`. Each issue gets `shotBox` (the element, in the shot's CSS px) and
+/// `shotSize` so the view can outline it.
+#[cfg(target_os = "macos")]
 async fn capture_shots(this: &gpui::WeakEntity<AuditApp>, cx: &mut gpui::AsyncWindowContext, json: String) -> String {
     use base64::Engine as _;
     let Ok(mut audit) = serde_json::from_str::<Value>(&json) else { return json };
@@ -231,6 +241,21 @@ pub struct AuditApp {
     suggest_task: Option<Task<()>>,
     /// Online lookups already made this session, by what was typed (lowercase).
     suggest_cache: std::collections::HashMap<String, Vec<String>>,
+    lighthouse: Option<LighthouseRun>,
+    /// Why the last Lighthouse run failed, and for which audit.
+    lighthouse_error: Option<(AuditKey, String)>,
+    /// How Lighthouse can run here (looked up when its view opens).
+    lighthouse_tool: lighthouse::Tool,
+}
+
+/// Which audit a Lighthouse run belongs to: its address and time.
+type AuditKey = (String, u64);
+
+struct LighthouseRun {
+    key: AuditKey,
+    /// Stops Lighthouse when dropped.
+    _run: lighthouse::Run,
+    _task: Task<()>,
 }
 
 /// What the address field completes to: Recent audits, then well-known sites.
@@ -329,7 +354,16 @@ impl AuditApp {
             recent_menu: None,
             suggest_task: None,
             suggest_cache: Default::default(),
+            lighthouse: None,
+            lighthouse_error: None,
+            lighthouse_tool: lighthouse::tool(),
         };
+        // Quitting mid-run must not leave Lighthouse and its Chrome behind.
+        cx.on_app_quit(|this, _| {
+            this.lighthouse = None;
+            async {}
+        })
+        .detach();
         if cx.global::<Prefs>().auto_update_due() {
             this.check_for_updates(false, window, cx);
         }
@@ -367,8 +401,230 @@ impl AuditApp {
 
     fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
         cx.global_mut::<Prefs>().view = view;
+        if view == View::Lighthouse {
+            self.lighthouse_tool = lighthouse::tool();
+        }
         set_menus(cx);
         cx.notify();
+    }
+
+    // ---- Lighthouse ----
+
+    /// Runs Lighthouse on the current audit's page and shows the comparison.
+    fn run_lighthouse(&mut self, cx: &mut Context<Self>) {
+        self.set_view(View::Lighthouse, cx);
+        let Some(r) = self.current() else { return };
+        // Two loads at once would slow each other down and skew both.
+        if self.is_busy() || self.lighthouse.is_some() {
+            return;
+        }
+        let key = r.key();
+        let url = lighthouse::target(&r.audit);
+        if !url.starts_with("http") {
+            return;
+        }
+        self.lighthouse_error = None;
+        let (run, outcome) = lighthouse::Run::start(url);
+        let for_audit = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let outcome = outcome.await.unwrap_or_else(|_| Err(t!("Lighthouse was interrupted.", "Lighthouse a été interrompu.").into()));
+            let _ = this.update(cx, |this, cx| this.finish_lighthouse(for_audit, outcome, cx));
+        });
+        self.lighthouse = Some(LighthouseRun { key, _run: run, _task: task });
+        cx.notify();
+    }
+
+    fn stop_lighthouse(&mut self, cx: &mut Context<Self>) {
+        if self.lighthouse.take().is_some() {
+            self.show_toast(t!("Lighthouse stopped", "Lighthouse arrêté"), cx);
+        }
+    }
+
+    fn finish_lighthouse(&mut self, key: AuditKey, outcome: Result<Value, String>, cx: &mut Context<Self>) {
+        self.lighthouse = None;
+        match outcome {
+            Ok(results) => {
+                for r in self.history.iter_mut().filter(|r| r.key() == key) {
+                    r.audit["lighthouse"] = results.clone();
+                    // Keep the comparison in the app's own copy, unless a newer audit replaced it.
+                    let copy = audits_dir().join(format!("{}.3csaudit", file_stem_for(&key.0)));
+                    let saved = std::fs::read_to_string(&copy).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+                    if saved.is_some_and(|d| d.get("savedAt").and_then(Value::as_u64) == Some(key.1) && d.pointer("/audit/url").and_then(Value::as_str) == Some(&key.0)) {
+                        let _ = std::fs::write(&copy, audit_file_json(&r.audit, &r.at));
+                    }
+                }
+                if self.current().is_none_or(|r| r.key() != key) {
+                    self.show_toast(tf!("Lighthouse finished for {}", "Lighthouse a terminé pour {}", short_url(&key.0)), cx);
+                }
+            }
+            Err(e) => self.lighthouse_error = Some((key, e)),
+        }
+        cx.notify();
+    }
+
+    fn lighthouse_button(&self, t: &Theme, r: &AuditResult, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        if self.lighthouse.is_some() {
+            return self.button(t, "lighthouse-stop", t!("Stop Lighthouse", "Arrêter Lighthouse"), false).on_click(cx.listener(|this, _, _, cx| this.stop_lighthouse(cx)));
+        }
+        let again = r.audit.get("lighthouse").is_some();
+        let label = if again { t!("Run Lighthouse again", "Relancer Lighthouse") } else { t!("Run Lighthouse", "Lancer Lighthouse") };
+        let off = self.is_busy() || !lighthouse::target(&r.audit).starts_with("http");
+        self.button(t, "lighthouse-run", label, !again)
+            .when(off, |el| el.opacity(0.45))
+            .on_click(cx.listener(|this, _, _, cx| this.run_lighthouse(cx)))
+    }
+
+    /// What the button will do, what is going on, or what went wrong.
+    fn lighthouse_note(&self, r: &AuditResult) -> (String, bool) {
+        let key = r.key();
+        if let Some(run) = &self.lighthouse {
+            return (
+                if run.key == key {
+                    t!("Lighthouse is loading the page in a hidden Chrome. This usually takes 20 to 60 seconds, longer the first time.", "Lighthouse charge la page dans un Chrome invisible. Cela prend en général 20 à 60 secondes, plus la première fois.").into()
+                } else {
+                    tf!("Lighthouse is still running for {}.", "Lighthouse tourne encore pour {}.", short_url(&run.key.0))
+                },
+                false,
+            );
+        }
+        if let Some((_, e)) = self.lighthouse_error.as_ref().filter(|(k, _)| *k == key) {
+            return (e.clone(), true);
+        }
+        let target = lighthouse::target(&r.audit);
+        if !target.starts_with("http") {
+            return (t!("Lighthouse only works on http(s) pages.", "Lighthouse ne fonctionne que sur les pages http(s).").into(), false);
+        }
+        let how = match self.lighthouse_tool {
+            lighthouse::Tool::Installed => t!("Runs Google's Lighthouse on this computer, in Chrome.", "Lance Lighthouse de Google sur cet ordinateur, dans Chrome."),
+            lighthouse::Tool::Npx => t!("Runs Google's Lighthouse on this computer, in Chrome. It isn't installed, so the first run downloads it from npm.", "Lance Lighthouse de Google sur cet ordinateur, dans Chrome. Il n'est pas installé : le premier lancement le télécharge depuis npm."),
+            lighthouse::Tool::Missing => t!("Lighthouse needs Node.js (nodejs.org) and Google Chrome on this computer. Node.js wasn't found.", "Lighthouse nécessite Node.js (nodejs.org) et Google Chrome sur cet ordinateur. Node.js est introuvable."),
+        };
+        let frame = if target == s(&r.audit, "url") { String::new() } else { tf!(" Lighthouse can't measure pages made of frames, so it runs on the main frame: {}", " Lighthouse ne sait pas mesurer les pages à cadres : il analyse le cadre principal, {}", short_url(&target)) };
+        (format!("{how}{frame}"), self.lighthouse_tool == lighthouse::Tool::Missing)
+    }
+
+    /// The Overview's way in: what Lighthouse does here, and its button.
+    fn lighthouse_card(&self, t: &Theme, r: &AuditResult, cx: &mut Context<Self>) -> Div {
+        let (note, bad) = self.lighthouse_note(r);
+        let show = r.audit.get("lighthouse").is_some();
+        t.surface(div())
+            .px_5()
+            .py(px(14.))
+            .flex()
+            .items_center()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().font_family(t.display).text_size(px(19.)).child(t!("Compare with Lighthouse", "Comparer avec Lighthouse")))
+                    .child(div().text_size(px(12.5)).text_color(if bad { t.bad } else { t.muted }).child(note)),
+            )
+            .child(div().flex_none().child(if show && self.lighthouse.is_none() {
+                self.button(t, "lighthouse-show", t!("See the comparison", "Voir la comparaison"), true).on_click(cx.listener(|this, _, _, cx| this.set_view(View::Lighthouse, cx)))
+            } else {
+                self.lighthouse_button(t, r, cx)
+            }))
+    }
+
+    fn lighthouse_view(&self, t: &Theme, r: &AuditResult, cx: &mut Context<Self>) -> AnyElement {
+        let (note, bad) = self.lighthouse_note(r);
+        let results = r.audit.get("lighthouse");
+        // Once there are results, only progress and errors are worth saying.
+        let say = results.is_none() || bad || self.lighthouse.is_some();
+        let mut head = card(t, t!("3CS and Lighthouse side by side", "3CS et Lighthouse côte à côte"))
+            .when(say, |el| el.child(div().text_color(if bad { t.bad } else { t.muted }).child(note)))
+            .child(div().flex().child(self.lighthouse_button(t, r, cx)));
+        let Some(results) = results else { return head.into_any_element() };
+        let at = chrono_lite::Stamp::from_unix(results.get("at").and_then(Value::as_u64).unwrap_or(0));
+        let mut facts = tf!("Lighthouse {} · desktop · {}", "Lighthouse {} · ordinateur · {}", s(results, "version"), at.label());
+        if s(results, "url") != s(&r.audit, "url") {
+            facts += &tf!(" · main frame only: {}", " · cadre principal seulement : {}", short_url(&s(results, "url")));
+        }
+        head = head.child(div().text_xs().text_color(t.faint).child(facts));
+
+        let mut cats = grid(5);
+        for (name, ours) in &r.eval.category_scores {
+            let theirs = lighthouse::category_score(results, name);
+            let side = |who: &str, score: Option<i64>, color: Hsla| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .child(match score {
+                        Some(v) => ring_in(t, v, color, 58., 6., 18.),
+                        None => div().size(px(58.)).flex().items_center().justify_center().text_color(t.faint).child(t!("n/a", "n/d")),
+                    })
+                    .child(div().text_xs().text_color(t.muted).child(who.to_string()))
+            };
+            // Lighthouse's own bands: orange from 50.
+            let their_color = theirs.map_or(t.faint, |v| if v >= 90 { t.good } else if v >= 50 { t.warn } else { t.bad });
+            let gap = theirs.map(|v| ours - v);
+            cats = cats.child(
+                col(t.surface(div()), 160.)
+                    .px_2()
+                    .py(px(14.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::BOLD).text_center().child(evaluator::category_name(name)))
+                    .child(div().flex().gap_3().child(side("3CS", Some(*ours), t.tone(*ours))).child(side("Lighthouse", theirs, their_color)))
+                    .child(div().text_xs().text_color(t.muted).child(match gap {
+                        None => String::new(),
+                        Some(0) => t!("Same score", "Même score").into(),
+                        Some(g) if g > 0 => tf!("3CS is {g} higher", "3CS : {g} de plus"),
+                        Some(g) => tf!("3CS is {} lower", "3CS : {} de moins", -g),
+                    })),
+            );
+        }
+
+        let pairs = lighthouse::pairs();
+        let (mut agree, mut differ) = (0, 0);
+        let mut tables = Vec::new();
+        for name in CATEGORY_ORDER {
+            let mut c = card(t, evaluator::category_name(name)).gap_0().child(table_row(t, true).child(cell(t!("Check", "Contrôle").into(), 2.2)).child(cell("3CS".into(), 1.)).child(cell("Lighthouse".into(), 1.)).child(cell(t!("Result", "Résultat").into(), 1.)));
+            for p in pairs.iter().filter(|p| p.category == name && p.kind != Match::OursOnly && !p.ids.is_empty()) {
+                let (a, b) = (p.our_side(&r.audit), p.their_side(results));
+                let only_theirs = p.kind == Match::TheirsOnly;
+                if a.verdict == Verdict::None && b.verdict == Verdict::None {
+                    continue;
+                }
+                let (word, color) = match lighthouse::agreement(&a, &b) {
+                    Some(true) => { agree += 1; (t!("Agree", "D'accord"), t.good) }
+                    Some(false) => { differ += 1; (t!("Differ", "Différent"), t.warn_text) }
+                    None if only_theirs => (t!("Lighthouse only", "Lighthouse seulement"), t.faint),
+                    None => (t!("Can't compare", "Non comparable"), t.faint),
+                };
+                let title = if only_theirs { p.theirs } else { p.ours };
+                c = c.child(
+                    table_row(t, false)
+                        .child(cell_el(2.2).flex().flex_col().child(div().font_weight(FontWeight::SEMIBOLD).child(title)).when(!p.note.is_empty(), |el| el.child(div().text_xs().text_color(t.muted).child(p.note))))
+                        .child(cell_el(1.).child(verdict(t, &a)))
+                        .child(cell_el(1.).child(verdict(t, &b)))
+                        .child(cell_el(1.).text_color(color).font_weight(FontWeight::SEMIBOLD).child(word)),
+                );
+            }
+            tables.push(c);
+        }
+        head = head.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_3()
+                .child(kpi(t, t!("Agree", "D'accord"), num(agree), Some(t.good), Some(t!("checks with the same outcome", "contrôles au même résultat").into())))
+                .child(kpi(t, t!("Differ", "Différents"), num(differ), Some(if differ == 0 { t.good } else { t.warn }), Some(t!("one passes, the other fails", "l'un réussit, l'autre échoue").into()))),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(head)
+            .child(cats)
+            .children(tables)
+            .child(div().text_sm().text_color(t.muted).child(t!("Scores with the same name don't use the same checks or weights: compare the lines, not just the totals. The Scoring Guide lists what matches what.", "Les scores de même nom n'utilisent ni les mêmes contrôles ni les mêmes poids : comparez les lignes, pas seulement les totaux. Le guide de notation indique les équivalences.")))
+            .into_any_element()
     }
 
     // ---- running an audit ----
@@ -392,6 +648,8 @@ impl AuditApp {
                 return;
             }
         };
+        // Both would load the page at once and skew each other's timings.
+        self.stop_lighthouse(cx);
         self.worker = Some(worker);
         self.status = Status::Loading { url: url.clone(), progress: 0.0, started: Instant::now() };
         window.set_window_title(&tf!("Auditing {}…", "Audit de {}…", short_url(&url)));
@@ -466,6 +724,8 @@ impl AuditApp {
             self.status = Status::Idle;
             window.set_window_title("3CS Audit");
             cx.notify();
+        } else {
+            self.stop_lighthouse(cx);
         }
     }
 
@@ -1168,7 +1428,7 @@ impl Render for AuditApp {
                             .child(div().text_xs().text_color(t.muted).child(short_url(&s(&r.audit, "url")))),
                     )
                     .child(match v {
-                        View::Overview => overview(&t, r, cx),
+                        View::Overview => overview(&t, r, self.lighthouse_card(&t, r, cx), cx),
                         View::Issues => issues(&t, r),
                         View::Performance => performance(&t, r),
                         View::Crawl => crawl(&t, r),
@@ -1178,6 +1438,7 @@ impl Render for AuditApp {
                         View::Links => links(&t, r),
                         View::Privacy => privacy(&t, r),
                         View::Passed => passed(&t, r),
+                        View::Lighthouse => self.lighthouse_view(&t, r, cx),
                         View::Guide => unreachable!(),
                     })
                     .into_any_element()
@@ -1248,6 +1509,7 @@ impl Render for AuditApp {
             root = root
                 .on_action(cx.listener(|this, _: &SaveAudit, _, cx| this.save_audit(cx)))
                 .on_action(cx.listener(|this, _: &ExportReport, _, cx| this.export_report(cx)))
+                .on_action(cx.listener(|this, _: &RunLighthouse, _, cx| this.run_lighthouse(cx)))
                 .on_action(cx.listener(|this, _: &Rerun, window, cx| {
                     if let Some(r) = this.current() {
                         let url = s(&r.audit, "url");
@@ -1341,10 +1603,14 @@ fn dot(color: Hsla) -> Div {
     div().flex_none().size(px(9.)).rounded_full().bg(color)
 }
 
-/// Circular score gauge drawn with GPU paths.
+/// Circular score gauge, in our own colour bands.
 fn ring(t: &Theme, value: i64, size: f32, stroke: f32, font: f32) -> Div {
+    ring_in(t, value, t.tone(value), size, stroke, font)
+}
+
+/// Circular score gauge drawn with GPU paths.
+fn ring_in(t: &Theme, value: i64, color: Hsla, size: f32, stroke: f32, font: f32) -> Div {
     let track = t.track;
-    let color = t.tone(value);
     let frac = (value.clamp(0, 100) as f32) / 100.0;
     div()
         .relative()
@@ -1706,7 +1972,7 @@ fn welcome(t: &Theme, prefs: &Prefs) -> Div {
         .child(recent)
 }
 
-fn overview(t: &Theme, r: &AuditResult, cx: &mut Context<AuditApp>) -> AnyElement {
+fn overview(t: &Theme, r: &AuditResult, lighthouse: Div, cx: &mut Context<AuditApp>) -> AnyElement {
     let a = &r.audit;
     let e = &r.eval;
     let mut cats = grid(5);
@@ -1783,6 +2049,7 @@ fn overview(t: &Theme, r: &AuditResult, cx: &mut Context<AuditApp>) -> AnyElemen
         .flex_col()
         .gap_4()
         .child(cats)
+        .child(lighthouse)
         .child(card(t, t!("At a glance", "En un coup d'œil")).child(kpis))
         .child(grid(2).child(col(top, 420.)).child(col(summary, 240.)))
         .into_any_element()
@@ -2603,6 +2870,67 @@ fn passed(t: &Theme, r: &AuditResult) -> AnyElement {
     col.into_any_element()
 }
 
+/// A line of a comparison table.
+fn table_row(t: &Theme, head: bool) -> Div {
+    let row = div().flex().gap_3().items_start().py(px(8.));
+    if head { row.text_size(px(10.5)).font_weight(FontWeight::BOLD).text_color(t.muted) } else { row.border_t_1().border_color(t.line).text_size(px(13.)) }
+}
+
+/// A table cell; `share` sets its width relative to the others.
+fn cell_el(share: f32) -> Div {
+    let mut el = div().min_w_0().flex_basis(px(0.));
+    el.style().flex_grow = Some(share);
+    el
+}
+
+fn cell(text: String, share: f32) -> Div {
+    cell_el(share).child(text)
+}
+
+fn verdict(t: &Theme, side: &lighthouse::Side) -> Div {
+    let (word, color) = match side.verdict {
+        Verdict::Pass => (t!("Pass", "Réussi"), t.good),
+        Verdict::Fail => (t!("Fail", "Échec"), t.bad),
+        Verdict::Info => (t!("Info only", "Indicatif"), t.faint),
+        Verdict::None => (t!("n/a", "n/d"), t.faint),
+    };
+    let text = if side.text.is_empty() { word.to_string() } else { format!("{word} · {}", side.text) };
+    div().flex().items_center().gap_2().child(dot(color)).child(div().min_w_0().child(text))
+}
+
+/// Which 3CS check matches which Lighthouse audit.
+fn equivalences(t: &Theme) -> Div {
+    let pairs = lighthouse::pairs();
+    let mut all = card(t, t!("3CS and Lighthouse: what matches what", "3CS et Lighthouse : les équivalences")).child(div().text_sm().text_color(t.muted).child(t!(
+        "Both score the same five categories from 0 to 100, but with their own checks and weights, so the totals can differ. 3CS also averages them into an overall score; Lighthouse doesn't. Green starts at 90 for both; red is below 60 for 3CS and below 50 for Lighthouse.",
+        "Les deux notent les cinq mêmes catégories de 0 à 100, mais avec leurs propres contrôles et poids : les totaux peuvent différer. 3CS en fait aussi une moyenne globale, pas Lighthouse. Le vert commence à 90 pour les deux ; le rouge est sous 60 pour 3CS et sous 50 pour Lighthouse."
+    )));
+    for name in CATEGORY_ORDER {
+        all = all.child(
+            div()
+                .flex()
+                .flex_col()
+                .child(div().mt_2().mb_1().font_family(t.display).text_size(px(17.)).child(evaluator::category_name(name)))
+                .child(table_row(t, true).child(cell("3CS".into(), 1.5)).child(cell("Lighthouse".into(), 1.5)).child(cell(t!("Match", "Équivalence").into(), 0.8)).child(cell(t!("Difference", "Différence").into(), 1.8)))
+                .children(pairs.iter().filter(|p| p.category == name).map(|p| {
+                    let (word, color) = match p.kind {
+                        Match::Same => (t!("Same", "Identique"), t.good),
+                        Match::Close => (t!("Close", "Proche"), t.warn_text),
+                        Match::OursOnly => (t!("3CS only", "3CS seulement"), t.faint),
+                        Match::TheirsOnly => (t!("Lighthouse only", "Lighthouse seulement"), t.faint),
+                    };
+                    let name = |v: &str| if v.is_empty() { cell("–".into(), 1.5).text_color(t.faint) } else { cell(v.into(), 1.5).font_weight(FontWeight::SEMIBOLD) };
+                    table_row(t, false)
+                        .child(name(p.ours))
+                        .child(name(p.theirs))
+                        .child(cell(word.into(), 0.8).text_color(color).font_weight(FontWeight::SEMIBOLD))
+                        .child(cell(p.note.into(), 1.8).text_color(t.muted))
+                })),
+        );
+    }
+    all
+}
+
 fn guide(t: &Theme) -> Div {
     let mut c = card(t, t!("How the score works", "Comment le score est calculé")).child(div().text_sm().text_color(t.muted).child(
         t!("The overall score is the average of five weighted categories. Critical groundwork weighs about 3×, cosmetic polish 1×, and near-misses earn half credit. Anything WebKit can't measure for a page never costs points.", "Le score global est la moyenne de cinq catégories pondérées. Les bases critiques comptent environ 3×, les finitions 1×, et les quasi-réussites rapportent la moitié des points. Ce que WebKit ne peut pas mesurer sur une page ne coûte jamais de points."),
@@ -2610,7 +2938,7 @@ fn guide(t: &Theme) -> Div {
     for (i, name) in CATEGORY_ORDER.iter().enumerate() {
         c = c.child(row(t, t.accent, evaluator::category_name(name), Some(evaluator::category_help(i).to_string()), None));
     }
-div().flex().flex_col().gap_4().child(c)
+    div().flex().flex_col().gap_4().child(c).child(equivalences(t))
 }
 
 /// Tiny local-time stamp without pulling in a date crate.

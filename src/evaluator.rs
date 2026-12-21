@@ -301,6 +301,17 @@ pub fn evaluate(audit: &Value) -> Evaluation {
         t!("Switch password forms to method=\"post\" so credentials never land in URLs, history or server logs.", "Passez les formulaires de mot de passe en method=\"post\" pour que les identifiants n'apparaissent jamais dans les URL, l'historique ou les journaux du serveur."));
     c.check(i(a, "deprecatedElements") == 0, t!("Deprecated HTML elements found", "Éléments HTML obsolètes trouvés"), t!("No deprecated HTML elements", "Aucun élément HTML obsolète"), false,
         t!("Replace <font>/<center>/<marquee>/<frameset> markup with CSS and modern layout.", "Remplacez les balises <font>/<center>/<marquee>/<frameset> par du CSS et une mise en page moderne."));
+    // Only on old <frameset> pages (both engines merge the frames before measuring).
+    if let Some(frames) = obj_opt(a, "frameset").map(as_value) {
+        let (total, read) = (i(&frames, "frames"), i(&frames, "read"));
+        c.critical.push(tf!("Page is built with frames (<frameset>, {total} frames)", "La page est construite avec des cadres (<frameset>, {total} cadres)"));
+        c.tips.push((c.critical[c.critical.len() - 1].clone(),
+            t!("Rebuild it as one HTML page with <nav> and <main>. The page's own document is empty, so search engines index each frame separately, without its menu, and phones display it poorly.", "Reconstruisez-la en une seule page HTML avec <nav> et <main>. Le document de la page est vide : les moteurs de recherche indexent chaque cadre séparément, sans son menu, et les téléphones l'affichent mal.").into()));
+        if read < total {
+            let w = tf!("{} frame(s) from other sites couldn't be read", "{} cadre(s) d'autres sites illisible(s)", total - read);
+            c.warn(w.clone(), w, t!("Their words, links and images are missing from this report. Audit their addresses directly.", "Leurs mots, liens et images manquent dans ce rapport. Auditez directement leurs adresses."));
+        }
+    }
     c.check(b(a, "metaRefresh") != Some(true), t!("Meta refresh redirect detected", "Redirection meta refresh détectée"), t!("No meta refresh redirect", "Aucune redirection meta refresh"), false,
         t!("Replace the meta refresh with a server-side 301/302 redirect.", "Remplacez le meta refresh par une redirection 301/302 côté serveur."));
     c.check(i(a, "landmarks") > 0, t!("No semantic page landmarks", "Aucune région sémantique"), t!("Semantic landmarks present", "Régions sémantiques présentes"), false,
@@ -829,6 +840,14 @@ mod tests {
         }));
         assert!(e.critical.is_empty(), "{:?}", e.critical);
         assert_eq!(e.category_scores[2].1, 100); // Best Practices
+    }
+
+    #[test]
+    fn framesets_are_flagged() {
+        let e = evaluate(&json!({ "url": "http://example.com/", "frameset": { "frames": 3, "read": 2 } }));
+        assert!(e.critical.iter().any(|c| c.contains("<frameset>")));
+        assert!(e.warnings.iter().any(|w| w.starts_with("1 frame")));
+        assert!(!evaluate(&json!({ "url": "http://example.com/" })).critical.iter().any(|c| c.contains("frameset")));
     }
 
     #[test]

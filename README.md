@@ -15,6 +15,10 @@ GitHub (only when you check for updates) and, while you type a site's name in th
 field, Clearbit's autocomplete (only the name typed is sent). Turn that off under
 **Suggest Sites Online** in the app menu to keep everything else local.
 
+Comparing with Lighthouse is optional and starts only when you press its button. It runs on your
+computer, in your own Chrome, which loads the audited page. If Lighthouse isn't installed, it is
+downloaded from npm the first time.
+
 ## Features
 
 - Five weighted categories: Performance, Accessibility, Best Practices, SEO, Agentic Browsing
@@ -27,6 +31,10 @@ field, Clearbit's autocomplete (only the name typed is sent). Turn that off unde
 - Paste and run: the clipboard button next to the address field (or ⌘⇧V / Ctrl+Shift+V)
   audits the copied address straight away
 - Save audits (`.3csaudit`) and reopen them offline; recent audits are kept automatically
+- Compare with Google's Lighthouse: run it from the app and see both results side by side, check
+  by check (needs Node.js 22.19 or later and Google Chrome). The Scoring Guide lists which 3CS
+  check matches which Lighthouse audit
+- Old `<frameset>` pages are read through their frames
 - Export a text report; copy the report or upgrade tips
 - The look of the 3CS Browser's built-in audit dashboard
 - Updates from GitHub releases (manual, or opt-in daily check), checksum-verified
@@ -77,10 +85,12 @@ Builds aren't code-signed yet. On first launch macOS Gatekeeper asks you to conf
 | `src/evaluator.rs` | scoring, a port of the browser's `SEOAuditEvaluator.swift` |
 | `src/webkit.rs` | macOS engine (offscreen WKWebView) |
 | `src/fetch/` | Windows engine: HTTP + a small HTML parser |
+| `src/lighthouse.rs` | runs Lighthouse, and the table pairing its audits with ours |
 | `src/menubar.rs` | in-window menus for Windows |
 | `src/updater.rs` | GitHub release checks and self-update |
 | `src/theme.rs` | the browser audit dashboard's colours and fonts |
 | `assets/seo_audit.js` | the audit script (shared with the browser) |
+| `assets/frames.js` | merges a `<frameset>` page's frames before the audit script runs |
 
 ## Credits
 

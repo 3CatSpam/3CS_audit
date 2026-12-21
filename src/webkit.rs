@@ -13,6 +13,9 @@ use objc2_web_kit::{WKContentWorld, WKSnapshotConfiguration, WKWebView, WKWebVie
 
 use crate::engine::AUDIT_SCRIPT;
 
+/// Merges a `<frameset>` page's frames into one document (see the file).
+const FRAMES_JS: &str = include_str!("../assets/frames.js");
+
 pub struct Worker {
     view: Retained<WKWebView>,
 }
@@ -56,9 +59,16 @@ impl Worker {
     /// Runs the audit script; resolves to its JSON string.
     pub fn run_audit(&self) -> oneshot::Receiver<Result<String, String>> {
         // The browser's audit script stays as it is; the JSON-LD details are added next to it.
+        // Framesets are merged into one page first. That repaints the page, so paint timings
+        // taken afterwards would be ours, not the site's: they are dropped. WebKit gives a
+        // TTFB of 0 when it doesn't know it.
         self.call_async(&format!(
-            "const __r = await {AUDIT_SCRIPT}; let __a; try {{ __a = JSON.parse(__r); }} catch (e) {{ return __r; }} \
-             try {{ __a.jsonLd = {}; }} catch (e) {{}} return JSON.stringify(__a);",
+            "const __f = await {FRAMES_JS}; const __r = await {AUDIT_SCRIPT}; let __a; try {{ __a = JSON.parse(__r); }} catch (e) {{ return __r; }} \
+             try {{ __a.jsonLd = {}; }} catch (e) {{}} \
+             const v = (__a.extras || {{}}).vitals; if (v && !v.ttfb) v.ttfb = null; \
+             if (__f) {{ __a.frameset = __f; __a.deprecatedElements += __f.tags; \
+               if (v) {{ v.fcp = v.lcp = v.cls = null; v.lcpTag = ''; }} }} \
+             return JSON.stringify(__a);",
             crate::jsonld::COLLECT_JS
         ))
     }
