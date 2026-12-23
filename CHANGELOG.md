@@ -3,6 +3,14 @@
 The app shows the section for its own version once after an update (Help ▸ What's New shows it
 again), and the release workflow uses it as the GitHub release notes. Keep `CHANGELOG.fr.md` in step.
 
+## 0.6.5
+
+- Recent audits: pages with similar addresses (`/a/b` and `/a-b`) each keep their own saved copy. Before, the later one replaced the other.
+- Recent audits: the start screen shows how much space saved audits take, and can list all of them. Audits that had dropped off the list are back.
+- File ▸ Saved Audits: clear saved audits automatically after 30 days, 90 days or a year, or above a maximum size. The oldest go first above 1 GB unless you change it.
+- A score that an app update changed is marked Outdated until you open or re-run the audit.
+- An interrupted save no longer loses your settings or a saved audit.
+
 ## 0.6.4
 
 - Compare with Lighthouse: a new button runs Google's Lighthouse on this computer and shows its scores and checks next to 3CS's. It needs Node.js and Google Chrome.

@@ -12,6 +12,7 @@ mod app;
 mod engine;
 mod evaluator;
 mod fetch;
+mod history;
 mod input;
 mod jsonld;
 mod lighthouse;
@@ -34,6 +35,7 @@ use serde_json::{Value, json};
 
 use crate::{
     app::{AuditApp, View},
+    history::{Limits, Recent},
 };
 
 actions!(
@@ -65,6 +67,7 @@ actions!(
         ScoringGuide,
         PasteAndRun,
         ClearRecent,
+        ToggleAllRecent,
         CheckForUpdates,
         ToggleAutoUpdate,
         ToggleOnlineSuggestions,
@@ -105,6 +108,20 @@ pub struct ShowRecentMenu {
     pub position: gpui::Point<gpui::Pixels>,
 }
 
+/// Clears saved audits older than `days` by themselves (`None`: never).
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = audit, no_json)]
+pub struct KeepDays {
+    pub days: Option<u64>,
+}
+
+/// Clears the oldest saved audits once all of them take more than `megabytes` (`None`: never).
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = audit, no_json)]
+pub struct KeepMegabytes {
+    pub megabytes: Option<u64>,
+}
+
 /// Puts `text` on the clipboard and confirms with `toast`.
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = audit, no_json)]
@@ -113,53 +130,13 @@ pub struct CopyText {
     pub toast: String,
 }
 
-/// A past audit, kept for File ▸ Open Recent.
-#[derive(Clone)]
-pub struct Recent {
-    pub url: String,
-    pub score: i64,
-    /// Local copy of the audit, so it reopens offline.
-    pub file: Option<PathBuf>,
-    /// Unix seconds when the audit ran (0: unknown).
-    pub at: u64,
-    pub critical: usize,
-    pub warnings: usize,
-    /// Page load time, when the engine measured it.
-    pub load_ms: Option<i64>,
-}
-
-impl Recent {
-    pub fn new(url: &str, file: Option<PathBuf>, audit: &Value, eval: &evaluator::Evaluation, at: u64) -> Self {
-        Self {
-            url: url.to_string(),
-            score: eval.score,
-            file,
-            at,
-            critical: eval.critical.len(),
-            warnings: eval.warnings.len(),
-            load_ms: evaluator::int(audit, "loadMS").filter(|&ms| ms > 0),
-        }
-    }
-
-    /// Entries saved before the stats were kept: read them from the saved audit.
-    fn backfill(mut self) -> Self {
-        let doc = self.file.as_ref().and_then(|f| fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok());
-        if let Some(doc) = doc {
-            let audit = doc.get("audit").cloned().unwrap_or(Value::Null);
-            if !audit.is_null() {
-                let at = doc.get("savedAt").and_then(Value::as_u64).unwrap_or(0);
-                let file = self.file.take();
-                self = Recent::new(&self.url, file, &audit, &evaluator::evaluate(&audit), at);
-            }
-        }
-        self
-    }
-}
-
 /// App-wide state the menus read: current view and recent audits.
 pub struct Prefs {
     pub view: View,
+    /// Newest first.
     pub recent: Vec<Recent>,
+    /// When saved audits are cleared by themselves.
+    pub limits: Limits,
     /// Off by default: the app contacts nothing but audited sites unless asked to.
     pub auto_update: bool,
     /// On by default: while typing an address, the name typed is sent to Clearbit's
@@ -212,30 +189,33 @@ fn prefs_path() -> PathBuf {
     support_dir().join("settings.json")
 }
 
-/// Where finished audits are kept for offline reopening (one file per URL, latest wins).
+/// Where finished audits are kept for offline reopening (one file per address, latest wins).
 pub fn audits_dir() -> PathBuf {
     support_dir().join("audits")
 }
 
 impl Prefs {
     fn load() -> Self {
-        let v: Value = fs::read_to_string(prefs_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+        let v: Value = history::read_settings(&prefs_path());
         let recent = v
             .get("recent")
             .and_then(Value::as_array)
             .map(|a| {
                 a.iter()
                     .filter_map(|r| {
-                        let recent = Recent {
+                        let file = r.get("file").and_then(Value::as_str).map(PathBuf::from);
+                        Some(Recent {
                             url: r.get("url")?.as_str()?.to_string(),
                             score: r.get("score")?.as_i64()?,
-                            file: r.get("file").and_then(Value::as_str).map(PathBuf::from),
+                            bytes: file.as_deref().map_or(0, history::size_of),
+                            file,
                             at: r.get("at").and_then(Value::as_u64).unwrap_or(0),
                             critical: r.get("critical").and_then(Value::as_u64).unwrap_or(0) as usize,
                             warnings: r.get("warnings").and_then(Value::as_u64).unwrap_or(0) as usize,
                             load_ms: r.get("loadMS").and_then(Value::as_i64),
-                        };
-                        Some(if r.get("at").is_none() { recent.backfill() } else { recent })
+                            scored_by: r.get("scoredBy").and_then(Value::as_str).map(String::from),
+                            outdated: r.get("outdated").and_then(Value::as_bool).unwrap_or(false),
+                        })
                     })
                     .collect()
             })
@@ -243,6 +223,7 @@ impl Prefs {
         Self {
             view: View::Overview,
             recent,
+            limits: Limits::from_settings(&v),
             auto_update: v.get("autoUpdate").and_then(Value::as_bool).unwrap_or(false),
             online_suggestions: v.get("onlineSuggestions").and_then(Value::as_bool).unwrap_or(true),
             last_update_check: v.get("lastUpdateCheck").and_then(Value::as_u64).unwrap_or(0),
@@ -270,7 +251,10 @@ impl Prefs {
             "recent": self.recent.iter().map(|r| json!({
                 "url": r.url, "score": r.score, "file": r.file,
                 "at": r.at, "critical": r.critical, "warnings": r.warnings, "loadMS": r.load_ms,
+                "scoredBy": r.scored_by, "outdated": r.outdated,
             })).collect::<Vec<_>>(),
+            "historyDays": self.limits.days,
+            "historyMB": self.limits.megabytes,
             "autoUpdate": self.auto_update,
             "onlineSuggestions": self.online_suggestions,
             "lastUpdateCheck": self.last_update_check,
@@ -282,15 +266,55 @@ impl Prefs {
         if let Some(dir) = path.parent() {
             let _ = fs::create_dir_all(dir);
         }
-        let _ = fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
+        let _ = history::write_atomic(&path, serde_json::to_string_pretty(&v).unwrap_or_default().as_bytes());
     }
 
+    /// Puts a new audit first, in place of the same address's previous one.
     pub fn remember(&mut self, recent: Recent) {
-        self.recent.retain(|r| r.url != recent.url);
+        let previous: Vec<Recent> = self.recent.extract_if(.., |r| r.url == recent.url).collect();
         self.recent.insert(0, recent);
-        self.recent.truncate(12);
+        for old in previous {
+            history::delete_copy(&old, &self.recent, &audits_dir());
+        }
+        self.clear_expired();
         self.save();
     }
+
+    /// The saved copy in `file` was just scored again: list its current score.
+    pub fn refresh(&mut self, file: &std::path::Path, now: Recent) {
+        if let Some(row) = self.recent.iter_mut().find(|r| r.file.as_deref() == Some(file) && r.url == now.url)
+            && *row != now
+        {
+            *row = now;
+            self.save();
+        }
+    }
+
+    /// Deletes the audits over the limits (the caller saves).
+    pub fn clear_expired(&mut self) {
+        for old in self.limits.expire(&mut self.recent, now_secs()) {
+            history::delete_copy(&old, &self.recent, &audits_dir());
+        }
+    }
+}
+
+/// Checks the saved audits in the background, then clears those over the limits.
+fn tidy_history(cx: &mut App) {
+    let before = cx.global::<Prefs>().recent.clone();
+    let rows = before.clone();
+    let tidied = cx.background_executor().spawn(async move { history::tidy(rows, &audits_dir()) });
+    cx.spawn(async move |cx| {
+        let tidied = tidied.await;
+        let _ = cx.update(|cx| {
+            let prefs = cx.global_mut::<Prefs>();
+            history::merge(&mut prefs.recent, &before, tidied);
+            prefs.clear_expired();
+            prefs.save();
+            set_menus(cx);
+            cx.refresh_windows();
+        });
+    })
+    .detach();
 }
 
 /// Installs the menus: the system menu bar on macOS, the in-window bar elsewhere.
@@ -379,8 +403,12 @@ fn build_menus(cx: &App) -> Vec<Menu> {
     let mut recent_items: Vec<MenuItem> = prefs
         .recent
         .iter()
+        .take(12)
         .enumerate()
-        .map(|(i, r)| MenuItem::action(format!("{}  ·  {}", app::short_url(&r.url), r.score), OpenRecent { index: i }))
+        .map(|(i, r)| {
+            let outdated = if r.outdated { t!(" (outdated)", " (obsolète)") } else { "" };
+            MenuItem::action(format!("{}  ·  {}{outdated}", app::short_url(&r.url), r.score), OpenRecent { index: i })
+        })
         .collect();
     if recent_items.is_empty() {
         recent_items.push(MenuItem::action(t!("No Recent Audits", "Aucun audit récent"), gpui::NoAction).disabled(true));
@@ -388,6 +416,30 @@ fn build_menus(cx: &App) -> Vec<Menu> {
         recent_items.push(MenuItem::separator());
         recent_items.push(MenuItem::action(t!("Clear Recent", "Effacer les récents"), ClearRecent));
     }
+
+    let mut saved_items = vec![
+        MenuItem::action(history::summary(&prefs.recent), gpui::NoAction).disabled(true),
+        MenuItem::separator(),
+        MenuItem::action(t!("Clear Automatically After", "Effacer automatiquement après"), gpui::NoAction).disabled(true),
+    ];
+    saved_items.extend(Limits::DAYS.map(|days| {
+        let name = match days {
+            Some(365) => t!("1 Year", "1 an").to_string(),
+            Some(n) => tf!("{n} Days", "{n} jours"),
+            None => t!("Never", "Jamais").to_string(),
+        };
+        MenuItem::action(name, KeepDays { days }).checked(prefs.limits.days == days)
+    }));
+    saved_items.push(MenuItem::separator());
+    saved_items.push(MenuItem::action(t!("Maximum Size (Oldest Cleared First)", "Taille maximale (les plus anciens d'abord)"), gpui::NoAction).disabled(true));
+    saved_items.extend(Limits::MEGABYTES.map(|megabytes| {
+        let name = match megabytes {
+            Some(n) if n >= 1000 => tf!("{} GB", "{} Go", n / 1000),
+            Some(n) => tf!("{n} MB", "{n} Mo"),
+            None => t!("No Limit", "Sans limite").to_string(),
+        };
+        MenuItem::action(name, KeepMegabytes { megabytes }).checked(prefs.limits.megabytes == megabytes)
+    }));
 
     let mut app_items = vec![
         MenuItem::action(t!("About 3CS Audit", "À propos de 3CS Audit"), About),
@@ -414,6 +466,7 @@ fn build_menus(cx: &App) -> Vec<Menu> {
             MenuItem::action(t!("New Audit", "Nouvel audit"), NewAudit),
             MenuItem::action(t!("Open Audit…", "Ouvrir un audit…"), OpenAudit),
             MenuItem::submenu(Menu::new(t!("Open Recent", "Ouvrir un audit récent")).items(recent_items)),
+            MenuItem::submenu(Menu::new(t!("Saved Audits", "Audits enregistrés")).items(saved_items)),
             MenuItem::separator(),
             MenuItem::action(t!("Run Audit", "Lancer l'audit"), RunAudit),
             MenuItem::action(t!("Paste and Run Audit", "Coller et lancer l'audit"), PasteAndRun),
@@ -621,10 +674,7 @@ fn main() {
             let prefs = cx.global_mut::<Prefs>();
             if a.index < prefs.recent.len() {
                 let r = prefs.recent.remove(a.index);
-                // Only delete copies the app saved itself, never a file the user opened.
-                if let Some(file) = r.file.filter(|f| f.starts_with(audits_dir())) {
-                    let _ = fs::remove_file(file);
-                }
+                history::delete_copy(&r, &prefs.recent, &audits_dir());
                 prefs.save();
                 set_menus(cx);
                 cx.refresh_windows();
@@ -633,6 +683,7 @@ fn main() {
         set_menus(cx);
         open_window(cx, initial.clone());
         cx.activate(true);
+        tidy_history(cx);
         cx.spawn(async move |cx| {
             use futures::StreamExt as _;
             while let Some(url) = opened_rx.next().await {

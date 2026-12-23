@@ -235,6 +235,8 @@ pub struct AuditApp {
     update_task: Option<Task<()>>,
     /// The open right-click menu of a Recent audits row: its index and where it was clicked.
     recent_menu: Option<(usize, gpui::Point<gpui::Pixels>)>,
+    /// The start screen lists every saved audit, not just the latest.
+    all_recent: bool,
     /// `i18n::epoch()` the results' text was built in.
     lang_epoch: u32,
     /// The pending online site lookup for the address field (replaced on each keystroke).
@@ -352,6 +354,7 @@ impl AuditApp {
             lang_epoch: crate::i18n::epoch(),
             update_task: None,
             recent_menu: None,
+            all_recent: false,
             suggest_task: None,
             suggest_cache: Default::default(),
             lighthouse: None,
@@ -447,10 +450,12 @@ impl AuditApp {
                 for r in self.history.iter_mut().filter(|r| r.key() == key) {
                     r.audit["lighthouse"] = results.clone();
                     // Keep the comparison in the app's own copy, unless a newer audit replaced it.
-                    let copy = audits_dir().join(format!("{}.3csaudit", file_stem_for(&key.0)));
+                    let Some(copy) = cx.global::<Prefs>().recent.iter().find(|p| p.url == key.0).and_then(|p| p.file.clone()) else { continue };
                     let saved = std::fs::read_to_string(&copy).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
                     if saved.is_some_and(|d| d.get("savedAt").and_then(Value::as_u64) == Some(key.1) && d.pointer("/audit/url").and_then(Value::as_str) == Some(&key.0)) {
-                        let _ = std::fs::write(&copy, audit_file_json(&r.audit, &r.at));
+                        let _ = history::write_atomic(&copy, audit_file_json(&r.audit, &r.at).as_bytes());
+                        let now = history::Recent::new(&key.0, Some(copy.clone()), &r.audit, &r.eval, key.1);
+                        cx.global_mut::<Prefs>().refresh(&copy, now);
                     }
                 }
                 if self.current().is_none_or(|r| r.key() != key) {
@@ -752,10 +757,10 @@ impl AuditApp {
         let at = chrono_lite::Stamp::now();
         // Keep a local copy so File ▸ Open Recent reopens it offline.
         let dir = audits_dir();
-        let copy = dir.join(format!("{}.3csaudit", file_stem_for(&url)));
-        let saved = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&copy, audit_file_json(&audit, &at))).is_ok();
+        let copy = dir.join(history::copy_name(&file_stem_for(&url), &url));
+        let saved = std::fs::create_dir_all(&dir).and_then(|_| history::write_atomic(&copy, audit_file_json(&audit, &at).as_bytes())).is_ok();
         let eval = evaluator::evaluate(&audit);
-        cx.global_mut::<Prefs>().remember(crate::Recent::new(&url, saved.then_some(copy), &audit, &eval, at.unix()));
+        cx.global_mut::<Prefs>().remember(history::Recent::new(&url, saved.then_some(copy), &audit, &eval, at.unix()));
         let shots = decode_shots(&audit);
         let ld = crate::jsonld::analyze(&audit);
         self.show(AuditResult { audit, eval, ld, at, opened_from: None, shots }, window, cx);
@@ -801,6 +806,8 @@ impl AuditApp {
                 self.worker = None;
                 let eval = evaluator::evaluate(&audit);
                 let at = saved_at.map(chrono_lite::Stamp::from_unix).unwrap_or_else(chrono_lite::Stamp::now);
+                let now = history::Recent::new(&s(&audit, "url"), Some(path.to_path_buf()), &audit, &eval, at.unix());
+                cx.global_mut::<Prefs>().refresh(path, now);
                 let shots = decode_shots(&audit);
                 let ld = crate::jsonld::analyze(&audit);
                 self.show(AuditResult { audit, eval, ld, at, opened_from: Some(path.to_path_buf()), shots }, window, cx);
@@ -891,6 +898,36 @@ impl AuditApp {
         let report = r.eval.report.clone();
         let name = format!("3cs-audit-{}.txt", file_stem_for(&s(&r.audit, "url")));
         self.write_with_prompt(name, report, cx);
+    }
+
+    /// Changes when saved audits are cleared; asks first if that deletes some right away.
+    fn set_limits(&mut self, limits: Limits, window: &mut Window, cx: &mut Context<Self>) {
+        let mut rows = cx.global::<Prefs>().recent.clone();
+        let gone = limits.expire(&mut rows, now_secs());
+        let apply = move |cx: &mut App| {
+            let prefs = cx.global_mut::<Prefs>();
+            prefs.limits = limits;
+            prefs.clear_expired();
+            prefs.save();
+            set_menus(cx);
+            cx.refresh_windows();
+        };
+        if gone.is_empty() {
+            return apply(cx);
+        }
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &if gone.len() == 1 { t!("Delete 1 older audit now?", "Supprimer 1 ancien audit maintenant ?").to_string() } else { tf!("Delete {} older audits now?", "Supprimer {} anciens audits maintenant ?", gone.len()) },
+            Some(&tf!("This limit frees {} right away. Deleted audits can't be recovered.", "Cette limite libère {} tout de suite. Les audits supprimés ne peuvent pas être récupérés.", history::size_label(history::total_bytes(&gone)))),
+            &[t!("Delete", "Supprimer"), t!("Cancel", "Annuler")],
+            cx,
+        );
+        cx.spawn(async move |_, cx| {
+            if answer.await == Ok(0) {
+                let _ = cx.update(apply);
+            }
+        })
+        .detach();
     }
 
     // ---- rendering ----
@@ -1317,7 +1354,7 @@ impl AuditApp {
     /// The right-click menu of a Recent audits row, over a backdrop that closes it.
     fn recent_menu(&self, t: &Theme, index: usize, position: gpui::Point<gpui::Pixels>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(r) = cx.global::<Prefs>().recent.get(index) else { return div().into_any_element() };
-        let reopen = if r.file.as_ref().is_some_and(|f| f.is_file()) { t!("Open", "Ouvrir") } else { t!("Re-run Audit", "Relancer l'audit") };
+        let reopen = if r.bytes > 0 { t!("Open", "Ouvrir") } else { t!("Re-run Audit", "Relancer l'audit") };
         let accent = t.accent;
         let item = |id: &'static str, label: &'static str, danger: bool, action: Box<dyn gpui::Action>| {
             div()
@@ -1399,7 +1436,7 @@ impl Render for AuditApp {
         }
         let body: AnyElement = match (self.current(), view) {
             (_, View::Guide) => guide(&t).into_any_element(),
-            (None, _) => welcome(&t, cx.global::<Prefs>()).into_any_element(),
+            (None, _) => welcome(&t, cx.global::<Prefs>(), self.all_recent).into_any_element(),
             (Some(r), v) => {
                 div()
                     .flex()
@@ -1492,7 +1529,8 @@ impl Render for AuditApp {
             .on_action(cx.listener(|this, a: &OpenRecent, window, cx| {
                 // The saved copy opens instantly and offline; Re-run fetches a fresh one.
                 if let Some(r) = cx.global::<Prefs>().recent.get(a.index).cloned() {
-                    match r.file.filter(|f| f.is_file()) {
+                    // Before 0.6.5 two addresses could share a file, until `tidy_history` has been by.
+                    match r.file.filter(|f| f.is_file() && (r.scored_by.is_some() || history::holds(f, &r.url))) {
                         Some(file) => this.load_file(&file, window, cx),
                         None => {
                             this.input.update(cx, |i, cx| i.set_text(r.url, cx));
@@ -1500,6 +1538,18 @@ impl Render for AuditApp {
                         }
                     }
                 }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleAllRecent, _, cx| {
+                this.all_recent = !this.all_recent;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, a: &KeepDays, window, cx| {
+                let limits = Limits { days: a.days, ..cx.global::<Prefs>().limits };
+                this.set_limits(limits, window, cx);
+            }))
+            .on_action(cx.listener(|this, a: &KeepMegabytes, window, cx| {
+                let limits = Limits { megabytes: a.megabytes, ..cx.global::<Prefs>().limits };
+                this.set_limits(limits, window, cx);
             }))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .on_action(|_: &Minimize, window, _| window.minimize_window())
@@ -1860,7 +1910,7 @@ fn whats_new(t: &Theme) -> Div {
 }
 
 /// One past audit: score ring, address, when and what it found. Click to reopen it.
-fn recent_row(t: &Theme, index: usize, r: &crate::Recent) -> gpui::Stateful<Div> {
+fn recent_row(t: &Theme, index: usize, r: &history::Recent) -> gpui::Stateful<Div> {
     let mut facts = Vec::new();
     if r.at > 0 {
         facts.push(chrono_lite::Stamp::from_unix(r.at).label());
@@ -1880,7 +1930,7 @@ fn recent_row(t: &Theme, index: usize, r: &crate::Recent) -> gpui::Stateful<Div>
     if let Some(ms) = r.load_ms {
         facts.push(if ms >= 1000 { tf!("loads in {:.1} s", "chargée en {:.1} s", ms as f64 / 1000.0) } else { tf!("loads in {ms} ms", "chargée en {ms} ms") });
     }
-    let reopen = if r.file.as_ref().is_some_and(|f| f.is_file()) { t!("Open", "Ouvrir") } else { t!("Re-run", "Relancer") };
+    let reopen = if r.bytes > 0 { t!("Open", "Ouvrir") } else { t!("Re-run", "Relancer") };
     let hover = t.line.opacity(0.45);
     let accent = t.accent;
     let (muted, critical) = (t.muted, t.bad);
@@ -1902,6 +1952,21 @@ fn recent_row(t: &Theme, index: usize, r: &crate::Recent) -> gpui::Stateful<Div>
             window.dispatch_action(Box::new(crate::ShowRecentMenu { index, position: e.position }), cx)
         })
         .child(ring(t, r.score, 40., 4., 13.))
+        .when(r.outdated, |el| {
+            el.child(
+                div()
+                    .id(("recent-outdated", index))
+                    .flex_none()
+                    .px_2()
+                    .py(px(2.))
+                    .rounded_full()
+                    .bg(t.warn.opacity(0.18))
+                    .text_size(px(11.5))
+                    .text_color(t.warn_text)
+                    .tooltip(|_, cx| cx.new(|_| Tip(t!("Scored by an older version of 3CS Audit. Open or re-run it for the current score.", "Noté par une version précédente de 3CS Audit. Ouvrez-le ou relancez-le pour le score actuel."))).into())
+                    .child(t!("Outdated", "Obsolète")),
+            )
+        })
         .child(
             div()
                 .flex_1()
@@ -1943,13 +2008,31 @@ fn recent_row(t: &Theme, index: usize, r: &crate::Recent) -> gpui::Stateful<Div>
         )
 }
 
-fn welcome(t: &Theme, prefs: &Prefs) -> Div {
+fn welcome(t: &Theme, prefs: &Prefs, all: bool) -> Div {
     let mut recent = card(t, t!("Recent audits", "Audits récents"));
     if prefs.recent.is_empty() {
         recent = recent.child(empty(t, t!("Audits you run show up here and under File ▸ Open Recent.", "Vos audits apparaissent ici et dans Fichier ▸ Ouvrir un audit récent.")));
     } else {
-        for (index, r) in prefs.recent.iter().take(8).enumerate() {
+        const LATEST: usize = 8;
+        recent = recent.child(div().text_size(px(12.5)).text_color(t.muted).child(tf!("{}. Limits: File ▸ Saved Audits.", "{}. Limites : Fichier ▸ Audits enregistrés.", history::summary(&prefs.recent))));
+        let count = prefs.recent.len();
+        for (index, r) in prefs.recent.iter().take(if all { count } else { LATEST }).enumerate() {
             recent = recent.child(recent_row(t, index, r));
+        }
+        if count > LATEST {
+            recent = recent.child(
+                div()
+                    .id("recent-all")
+                    .pt_2()
+                    .px_2()
+                    .border_t_1()
+                    .border_color(t.line)
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .text_color(t.accent)
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleAllRecent), cx))
+                    .child(if all { t!("Show fewer", "Afficher moins").to_string() } else { tf!("Show all {count}", "Tout afficher ({count})") }),
+            );
         }
     }
     div()

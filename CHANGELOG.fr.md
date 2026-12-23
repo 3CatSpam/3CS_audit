@@ -2,6 +2,14 @@
 
 Version française de `CHANGELOG.md` : mêmes sections, même ordre.
 
+## 0.6.5
+
+- Audits récents : les pages aux adresses proches (`/a/b` et `/a-b`) gardent chacune leur copie enregistrée. Avant, la dernière remplaçait l'autre.
+- Audits récents : l'écran d'accueil indique la place occupée par les audits enregistrés et peut tous les afficher. Les audits sortis de la liste sont de retour.
+- Fichier ▸ Audits enregistrés : effacez automatiquement les audits après 30 jours, 90 jours ou un an, ou au-delà d'une taille maximale. Au-delà de 1 Go, les plus anciens sont effacés, sauf si vous changez ce réglage.
+- Un score modifié par une mise à jour de l'application est marqué Obsolète jusqu'à ce que vous ouvriez ou relanciez l'audit.
+- Un enregistrement interrompu ne fait plus perdre vos réglages ni un audit enregistré.
+
 ## 0.6.4
 
 - Comparer avec Lighthouse : un nouveau bouton lance Lighthouse de Google sur cet ordinateur et affiche ses scores et contrôles à côté de ceux de 3CS. Il faut Node.js et Google Chrome.

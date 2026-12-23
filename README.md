@@ -30,7 +30,8 @@ downloaded from npm the first time.
   `instagram.com`. Tab, → or End takes it, Esc drops it
 - Paste and run: the clipboard button next to the address field (or ⌘⇧V / Ctrl+Shift+V)
   audits the copied address straight away
-- Save audits (`.3csaudit`) and reopen them offline; recent audits are kept automatically
+- Save audits (`.3csaudit`) and reopen them offline; recent audits are kept automatically,
+  up to the age or total size set in File ▸ Saved Audits (1 GB by default)
 - Compare with Google's Lighthouse: run it from the app and see both results side by side, check
   by check (needs Node.js 22.19 or later and Google Chrome). The Scoring Guide lists which 3CS
   check matches which Lighthouse audit
@@ -85,6 +86,7 @@ Builds aren't code-signed yet. On first launch macOS Gatekeeper asks you to conf
 | `src/evaluator.rs` | scoring, a port of the browser's `SEOAuditEvaluator.swift` |
 | `src/webkit.rs` | macOS engine (offscreen WKWebView) |
 | `src/fetch/` | Windows engine: HTTP + a small HTML parser |
+| `src/history.rs` | saved audits: files, size, automatic clearing, outdated scores |
 | `src/lighthouse.rs` | runs Lighthouse, and the table pairing its audits with ours |
 | `src/menubar.rs` | in-window menus for Windows |
 | `src/updater.rs` | GitHub release checks and self-update |
